@@ -363,7 +363,10 @@ void NemoChonk::load_layer(int il) {
 
     const bool attn = geo_.is_attn(il), draft = geo_.is_draft(il);
     const bool dense = geo_.has_dense(il), moe = geo_.has_moe(il);
-    L.moe = moe;   // the core routes the MoE blocks' experts between layer_head and layer_tail (lot 5)
+    // L.moe stays false: the core's MoE machinery (MMQ setup, expert cache, route_card) expects load_moe()
+    // to have set L.gate_inp/L.gu_type/L.d_type…, which this architecture does not use — its MoE is wired
+    // through the route()/moe_shared() hooks (lot 5).  Setting L.moe here crashed the core's MMQ setup
+    // (SIGSEGV after assign_scratch, discovered at the lot-4 partial run).
     const int64_t e = geo_.n_embd, hc = geo_.hc;
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
