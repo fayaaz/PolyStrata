@@ -453,12 +453,16 @@ size_t NemoChonk::recurrent_floats() const {
 // The blocks' caches: the recurrent blocks' short-conv past and Householder state in state_ (in the order
 // recurrent_floats() counts them), and the attention blocks' MQA K/V caches and indexer key cache from
 // kv_alloc() (lot 4: one shared k/v head of head_dim floats and one indexer key of idx_dim floats a
-// position, growing with the sequence).  The indexer's selection scratch is allocated here too.
+// position, growing with the sequence).  The MTP draft block is skipped (its caches are lot 7).  The
+// indexer's selection scratch is allocated here too.
 void NemoChonk::alloc_caches() {
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
-        if (il >= geo_.n_layer) not_implemented("alloc_caches (the MTP draft block, lot 7)");
+        // The MTP draft block's caches are lot 7: skipped here so alloc_caches() completes and the
+        // trunk runs up to the first FFN/MoE sublayer (lot 5).  The draft block is not run by a
+        // normal pass, so its caches are only needed when the draft itself runs (lot 7).
+        if (il >= geo_.n_layer) continue;   // caches du bloc draft MTP : lot 7
         if (geo_.is_attn(il)) {
             // Lot 4: the MQA K/V caches (one shared head) and the indexer's key cache, a row a position.
             B.mqa_k = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
