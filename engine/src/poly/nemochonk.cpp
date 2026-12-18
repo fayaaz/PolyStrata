@@ -367,6 +367,9 @@ void NemoChonk::load_geometry() {
     if (problems) throw std::runtime_error("nemochonk: " + std::to_string(problems) + " bad top-level tensor(s)");
     // the head's hyper-connection read weights {hc} are uploaded in load_layer(0), inside the core's
     // two-pass load where the dense arena exists (uploading here, before it, would leave a null Dev).
+    // Lot 6: the per-layer stream dump of the logits parity protocol (strata-poly --dump-logits sets
+    // NC_DUMP_LAYERS to the output directory; unset, the dump is off and costs nothing).
+    if (const char* d = std::getenv("NC_DUMP_LAYERS")) dump_dir_ = d;
     if (draft_)
         throw std::runtime_error("nemochonk: this file carries an MTP draft block (nextn=" +
                                  std::to_string(geo_.nextn) + "); the draft block is lot 7 — run with --no-draft until then");
@@ -646,7 +649,7 @@ void NemoChonk::assign_scratch() {
 // projection's channels (the conv state and weight slices follow the reference's q|k|v concat order), the
 // r-step Householder recurrence and its epilogue, then the output projection — leaving the mixer's output in
 // ao_.  Single sequence only: step()'s multi-sequence rows and the window's state snapshots are lot 6.
-void NemoChonk::run_householder(Block& B, int n) {
+void NemoChonk::run_householder(Block& B, int il, int n) {
     const int d = geo_.state, h = geo_.n_group, r = geo_.r, v = geo_.inner / h;
     const int cq = h * d, ck = r * h * d, cv = r * h * v;   // the q, k, v channel counts of the concat
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
@@ -656,16 +659,64 @@ void NemoChonk::run_householder(Block& B, int n) {
     lin(B.ssm_alpha, xn_, hh_alpha_, n, xq_);
     lin(B.ssm_beta, xn_, hh_beta_, n, xq_);
     lin(B.attn_gate, xn_, hh_gate_, n, xq_);
+    // Lot 6: the raw projections, before the conv (compared against the reference's
+    // "qkv_mixed_transposed" node and NumPy recomputations from the GGUF weights).
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_projq_L%d", il);
+        dump_dev(tag, hh_qp_, (size_t) n * (size_t) cq);
+        std::snprintf(tag, sizeof tag, "poly_projk_L%d", il);
+        dump_dev(tag, hh_kp_, (size_t) n * (size_t) ck);
+        std::snprintf(tag, sizeof tag, "poly_projv_L%d", il);
+        dump_dev(tag, hh_vp_, (size_t) n * (size_t) cv);
+        std::snprintf(tag, sizeof tag, "poly_proja_L%d", il);
+        dump_dev(tag, hh_alpha_, (size_t) n * (size_t) h);
+        std::snprintf(tag, sizeof tag, "poly_projb_L%d", il);
+        dump_dev(tag, hh_beta_, (size_t) n * (size_t) r * (size_t) h);
+        std::snprintf(tag, sizeof tag, "poly_projg_L%d", il);
+        dump_dev(tag, hh_gate_, (size_t) n * (size_t) h * (size_t) v);
+    }
     const float* w = fp(B.ssm_conv1d);
     conv4_silu(hh_qp_, B.past, w, hh_qm_, cq, n, st_);
     conv4_silu(hh_kp_, B.past + (size_t) cq * (geo_.conv_k - 1), w + (size_t) cq * geo_.conv_k, hh_km_, ck, n,
                st_);
     conv4_silu(hh_vp_, B.past + (size_t) (cq + ck) * (geo_.conv_k - 1), w + (size_t) (cq + ck) * geo_.conv_k,
                hh_vm_, cv, n, st_);
+    // Lot 6: the conv outputs (compared against a NumPy conv over the reference's "conv_input" node).
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_convq_L%d", il);
+        dump_dev(tag, hh_qm_, (size_t) n * (size_t) cq);
+        std::snprintf(tag, sizeof tag, "poly_convk_L%d", il);
+        dump_dev(tag, hh_km_, (size_t) n * (size_t) ck);
+        std::snprintf(tag, sizeof tag, "poly_convv_L%d", il);
+        dump_dev(tag, hh_vm_, (size_t) n * (size_t) cv);
+    }
     nc_hh_step(hh_qm_, hh_km_, hh_vm_, hh_alpha_, hh_beta_, fp(B.ssm_dt), fp(B.ssm_a), hh_gate_, fp(B.ssm_norm),
                hh_qkv_, hh_decay_, hh_share_, B.s, hh_out_, hh_gated_, d, v, h, r, n, 1e-6f, rms_eps_,
                geo_.decay_min, st_);
-    lin(B.attn_output, hh_gated_, ao_, n, xq_);
+    // Lot 6: the recurrence's raw output (all r sub-steps, [row][head][j]) and the epilogue's output,
+    // before the output projection (compared against the reference's "attn_output" node and a NumPy
+    // epilogue).  The recurrent state and the conv state are dumped for block 0 only (1.5 MB a dump).
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_hhout_L%d", il);
+        dump_dev(tag, hh_out_, (size_t) n * (size_t) r * (size_t) h * (size_t) d);
+        std::snprintf(tag, sizeof tag, "poly_hhgated_L%d", il);
+        dump_dev(tag, hh_gated_, (size_t) n * (size_t) h * (size_t) v);
+        if (il == 0) {
+            std::snprintf(tag, sizeof tag, "poly_state_L%d", il);
+            dump_dev(tag, B.s, (size_t) h * (size_t) d * (size_t) d);
+            std::snprintf(tag, sizeof tag, "poly_past_L%d", il);
+            dump_dev(tag, B.past, (size_t) (cq + ck + cv) * (size_t) (geo_.conv_k - 1));
+        }
+    }
+    // Lot 6 fix: the output projection's input is hh_gated_, NOT xn_ — xq_ still holds Q8_1(xn_) from the
+    // top of run_householder, and lin_raw trusts a non-null xq blindly (it reads w.n_in Q8_1 blocks from
+    // it), so passing xq_ here made wo read Q8_1(xn_[0:w.n_in]) instead of hh_gated_ (proven at lot 6:
+    // poly_mixer_L0 correlated 1.0000 with Wo @ xn_[0:1536]).  The 4-arg form lets lin_raw quantize the
+    // actual input, as run_dense_ffn's and run_moe's call sites already do.
+    lin(B.attn_output, hh_gated_, ao_, n);
 }
 
 // The attention block's mixer on xn_ (the HC read, normed): the MQA projections (q per head, one shared k/v
@@ -703,7 +754,9 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
     int n_sel = 0;
     if (n_kv > itopk) {
         layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), iq_norm_, n_embd_, n, geo_.norm_eps, st_);
-        lin(B.idx_attn_q_b, iq_norm_, iq_q_, n, xq_);
+        // Lot 6 fix: iq_norm_ is LayerNorm(xn_), not xn_ — xq_ holds Q8_1(xn_), so the 5-arg form quantized the
+        // wrong vector (same size, wrong values).  The 4-arg form quantizes iq_norm_ itself.
+        lin(B.idx_attn_q_b, iq_norm_, iq_q_, n);
         lin(B.idx_proj, xn_, iq_w_, n, xq_);
         // The score buffer must hold n * n_kv floats; it was sized for rows_ * max_context in alloc_caches().
         if ((int64_t) n * n_kv > (int64_t) rows_ * iq_score_rows_)
@@ -720,8 +773,46 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
     const float scale = 1.0f / std::sqrt((float) hd);
     nc_mqa_attend(mq_q_, B.mqa_k, B.mqa_v, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_);
 
-    // 6. The output projection.
-    lin(B.attn_output, mq_out_, ao_, n, xq_);
+    // 6. The output projection.  Lot 6 fix: mq_out_ (n_head*head_dim floats) is not xn_ — xq_ holds
+    // Q8_1(xn_) (n_embd floats), and lin_raw would read w.n_in Q8_1 blocks from it (past the valid data
+    // when w.n_in > n_embd).  The 4-arg form quantizes mq_out_ itself.
+    lin(B.attn_output, mq_out_, ao_, n);
+}
+
+// Lot 6 (logits parity protocol): write `words` floats from a device buffer to
+// <dump_dir_>/<tag>_p<pos_>.f32 (raw float32).  No-op when NC_DUMP_LAYERS is unset.  Synchronous on
+// purpose: the dump is a diagnosis tool, not a hot path.
+void NemoChonk::dump_dev(const char* tag, const float* dev, size_t words) {
+    // Read the directory lazily: --dump-logits sets NC_DUMP_LAYERS in dump_logits_run, AFTER the engine is
+    // open (load_geometry has already run); the load_geometry read covers a variable set before the open.
+    if (dump_dir_.empty()) {
+        const char* d = std::getenv("NC_DUMP_LAYERS");
+        if (!d || !*d) return;
+        dump_dir_ = d;
+    }
+    std::vector<float> h(words);
+    ck(cudaMemcpyAsync(h.data(), dev, words * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk: dump");
+    ck(cudaStreamSynchronize(cs(st_)), "nemochonk: dump");
+    char name[96];
+    std::snprintf(name, sizeof name, "%s_p%lld.f32", tag, (long long) pos_);
+    const std::string path = dump_dir_ + "\\" + name;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) throw std::runtime_error("nemochonk: cannot write " + path);
+    std::fwrite(h.data(), sizeof(float), words, f);
+    std::fclose(f);
+}
+
+// Lot 6 (logits parity protocol): dump the post-block streams of block il.  layer_head always works on r_
+// from offset 0 (the core's shift_rows() moves a half's rows there before the call), so the n rows the block
+// just processed are r_[0 .. n*hc*n_embd), layout [row][stream][embd], embd fastest.  The reference's
+// l_out-<il> node (llama.cpp build_trunk's cb(streams, "l_out", il)) holds the same streams as a ggml tensor
+// with ne = [hc, n_embd*n_tokens], i.e. [token][embd][stream], stream fastest — the comparison script
+// transposes one of the two.
+void NemoChonk::dump_layer_streams(int il, int n) {
+    char tag[32];
+    std::snprintf(tag, sizeof tag, "poly_L%d", il);
+    dump_dev(tag, r_, (size_t) n * (size_t) geo_.hc * (size_t) n_embd_);
 }
 
 // The trunk's head for a block: read the hc streams with the block's attn read weights, norm, and run the
@@ -735,6 +826,9 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
 void NemoChonk::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     const bool dense = geo_.has_dense(il), moe = geo_.has_moe(il);
+    // Lot 6: the streams as they enter block 0 (the repeated token embedding) — compared against the
+    // reference's "embd" node to isolate the embedding read from the block math.
+    if (il == 0) dump_dev("poly_embedstreams", r_, (size_t) n * (size_t) geo_.hc * (size_t) n_embd_);
     // Lot 5: a MoE block's router shortcut — the HC read with hc_moe_read, RMSNormed with
     // ffn_pre_exp_norm — from the streams as they are BEFORE the mixer's write.
     if (moe) {
@@ -744,34 +838,79 @@ void NemoChonk::layer_head(Layer& L, int il, int n) {
     // HC read: cur_ = sum_s hc_attn_read[s] * r_[t][s][:], then RMSNorm with attn_norm into xn_
     nc_hc_read(r_, fp(B.hc_attn_read), cur_, n_embd_, n, st_);
     rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    // Lot 6: the mixer's input (the HC read RMSNormed) — compared against the reference's
+    // "attn_norm-<il>" node to isolate the HC read + norm from the mixer math.
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_attn_L%d", il);
+        dump_dev(tag, xn_, (size_t) n * (size_t) n_embd_);
+    }
     if (rows_of_) not_implemented("layer_head mixer (step()'s multi-sequence rows, lot 6)");
     if (geo_.is_attn(il))
         run_mqa(B, il, n);
     else
-        run_householder(B, n);
+        run_householder(B, il, n);
+    // Lot 6: the mixer's output, before the attention HC write (poly_mixer_L<il>).
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_mixer_L%d", il);
+        dump_dev(tag, ao_, (size_t) n * (size_t) n_embd_);
+    }
     // HC write: the mixer's output back into the streams, in place (nc_hc_write of lot 2)
     nc_hc_write(fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, r_, n_embd_, n, st_);
-    if (!dense && !moe) return;   // the recurrent blocks with no FFN sublayer (2, 6, 11, ...)
+    // Lot 6: the streams after the attention write, before the FFN read (poly_postattn_L<il>).
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_postattn_L%d", il);
+        dump_dev(tag, r_, (size_t) n * (size_t) geo_.hc * (size_t) n_embd_);
+    }
+    if (!dense && !moe) {   // the recurrent blocks with no FFN sublayer (2, 6, 11, ...)
+        dump_layer_streams(il, n);   // lot 6
+        return;
+    }
     // The FFN sublayer (lot 5): the HC read with hc_ffn_read, RMSNormed with ffn_norm — from the streams
     // as the mixer's write left them (the reference reads it after write(hc_attn_mix, ...)).
     nc_hc_read(r_, fp(B.hc_ffn_read), cur_, n_embd_, n, st_);
     rms_norm(cur_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    // Lot 6: the FFN's input (poly_ffnin_L<il>).
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_ffnin_L%d", il);
+        dump_dev(tag, xn_, (size_t) n * (size_t) n_embd_);
+    }
     if (dense)
         run_dense_ffn(B, il, n);
     else
         run_moe(B, il, n);
     // HC write: the FFN's output back into the streams.
     nc_hc_write(fp(B.hc_ffn_mix), fp(B.hc_ffn_write), ao_, r_, n_embd_, n, st_);
+    dump_layer_streams(il, n);   // lot 6
 }
 
 // The dense FFN sublayer on xn_ (lot 5a): up -> the squared ReLU (tanh soft-clamp at 16, kernel
 // nc_relu_sq_clamp) -> down, leaving the output in ao_.  The reference's build_ffn with LLM_FFN_RELU_SQR
-// and no gate (up-only).
+// and no gate (up-only).  Lot 6: fine-grained dumps of the up projection, the activation and the output
+// for the parity localization (poly_ffnup_ / poly_ffnact_ / poly_ffnout_).
 void NemoChonk::run_dense_ffn(Block& B, int il, int n) {
     const int64_t ffd = geo_.ff_dense[(size_t) il];
     lin(B.ffn_up, xn_, ff_up_, n);
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_ffnup_L%d", il);
+        dump_dev(tag, ff_up_, (size_t) n * (size_t) ffd);
+    }
     nc_relu_sq_clamp(ff_up_, ff_act_, (int)((int64_t) n * ffd), 16.0f, st_);
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_ffnact_L%d", il);
+        dump_dev(tag, ff_act_, (size_t) n * (size_t) ffd);
+    }
     lin(B.ffn_down, ff_act_, ao_, n);
+    {
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "poly_ffnout_L%d", il);
+        dump_dev(tag, ao_, (size_t) n * (size_t) n_embd_);
+    }
 }
 
 // The latent MoE sublayer (lot 5a/5b).  The reference's build_moe(x, routed): the router logits and the

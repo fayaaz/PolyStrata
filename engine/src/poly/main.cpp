@@ -2178,6 +2178,44 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     return 0;
 }
 
+// Lot 6 logits parity protocol (--dump-logits DIR): feed each --tokens token ONE AT A TIME through eval()
+// and write the resulting logits to DIR/poly_logits_p<k>.f32 (n_vocab float32, k the token's position, the
+// logits predicting position k+1).  The per-layer post-block streams go to the same directory through
+// NC_DUMP_LAYERS, which NemoChonk::load_geometry reads and layer_head dumps (nemochonk.cpp).  Deterministic:
+// no sampling, no draft, graphs off (forced by the flag) so each pass really executes.
+int dump_logits_run(Engine& engine, const std::vector<int32_t>& ids, const std::string& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) throw std::runtime_error("cannot create " + dir + ": " + ec.message());
+#ifdef _WIN32
+    _putenv_s("NC_DUMP_LAYERS", dir.c_str());
+#else
+    setenv("NC_DUMP_LAYERS", dir.c_str(), 1);
+#endif
+    engine.end_read();
+    const int nv = engine.n_vocab();
+    for (size_t k = 0; k < ids.size(); ++k) {
+        const int32_t t = ids[k];
+        engine.eval(&t, 1, true);
+        const float* lg = engine.logits();
+        if (!lg) throw std::runtime_error("no logits after eval");
+        char name[64];
+        std::snprintf(name, sizeof name, "poly_logits_p%zu.f32", k);
+        const std::string path = dir + "\\" + name;
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot write " + path);
+        std::fwrite(lg, sizeof(float), (size_t) nv, f);
+        std::fclose(f);
+        int best = 0;
+        for (int i = 1; i < nv; ++i)
+            if (lg[i] > lg[best]) best = i;
+        std::fprintf(stderr, "strata-poly: dump pos=%zu token=%d argmax=%d (%.6f) -> %s\n", k, t, best,
+                     lg[best], path.c_str());
+    }
+    return 0;
+}
+
 // --check-batch K: K prompts, the --tokens one without its first 0, 1, ... K-1 tokens, each answered greedily on
 // its own and then all of them together in their own sequences (Engine::step()).  With --check-stagger the
 // sequences differ in all but the model: sequence j's prompt is the first n >> 3 (K - 1 - j) tokens of --tokens' n
@@ -2585,7 +2623,7 @@ int main(int argc, char** argv) {
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
-    std::string images, pinned, pin_dir;
+    std::string images, pinned, pin_dir, dump_logits_dir;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2739,6 +2777,16 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
         else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
         else if (a == "--dump-layers") o.dump = true;
+        else if (a == "--dump-logits") {
+            // Lot 6 logits parity protocol: instead of generating, feed each --tokens token ONE AT A TIME
+            // through eval() and write the logits to DIR/poly_logits_p<k>.f32; the per-layer streams go to
+            // the same directory through NC_DUMP_LAYERS (NemoChonk::dump_layer_streams).  Graphs are forced
+            // off so every pass really runs the launches (a recorded graph would skip the dump), and the
+            // draft is forced off (the MTP block is lot 7).
+            dump_logits_dir = val();
+            o.graphs = false;
+            o.draft = false;
+        }
         else if (a == "--check-structure") check_structure = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
@@ -2786,7 +2834,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
+    if (o.model.empty() || (!want_serve && ids.empty()) || (max_new < 1 && dump_logits_dir.empty())) {
         if (argc <= 1) {
             usage();
             return 2;
@@ -2923,7 +2971,9 @@ int main(int argc, char** argv) {
         ss.pin_dir = pin_dir;
         ss.trace_events = want_trace_events;
         int rc = 0;
-        if (want_serve) {
+        if (!dump_logits_dir.empty()) {
+            rc = dump_logits_run(engine, ids, dump_logits_dir);
+        } else if (want_serve) {
             rc = serve(ss);
         } else if ((long long) ids.size() + max_new > engine.max_context()) {
             throw std::runtime_error("the prompt and --max-new together exceed --max-context");

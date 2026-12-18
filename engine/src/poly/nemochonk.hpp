@@ -169,7 +169,7 @@ private:
 
     /// The recurrent block's Householder mixer on xn_ (lot 3): the projections, the short conv, the r-step
     /// recurrence and the output epilogue, leaving the mixer's output in ao_.
-    void run_householder(Block& B, int n);
+    void run_householder(Block& B, int il, int n);
 
     /// The attention block's mixer on xn_ (lot 4): the MQA projections, the indexer's key and query
     /// projections with their LayerNorms, the top-k selection past idx_topk positions, the MQA attention
@@ -211,6 +211,20 @@ private:
 
     /// Prints the cache's stats (hits, misses, evictions, bytes loaded) to stderr.
     void print_cache_stats() const;
+
+    /// Lot 6 (logits parity protocol): the directory NC_DUMP_LAYERS names, or empty when the per-layer
+    /// stream dump is off.  Read once in load_geometry(); --dump-logits of strata-poly sets the variable.
+    std::string dump_dir_;
+
+    /// Lot 6: writes the post-block streams of block il — the n rows layer_head just processed, at r_
+    /// offset 0, layout [row][stream][embd] — to <dump_dir_>/poly_L<il>_p<pos_>.f32 (raw float32).
+    /// No-op when dump_dir_ is empty.  The reference's l_out-<il> graph node holds the same streams in
+    /// ggml's [token][embd][stream] order; the comparison script transposes.
+    void dump_layer_streams(int il, int n);
+
+    /// Lot 6: writes `words` floats from a device buffer to <dump_dir_>/<tag>_p<pos_>.f32.  No-op when
+    /// NC_DUMP_LAYERS is unset (read lazily, so --dump-logits can set it after the engine is open).
+    void dump_dev(const char* tag, const float* dev, size_t words);
 
     NemochonkGeometry geo_;
     std::vector<NemochonkTensor> inventory_;   ///< the file's expected tensors, from load_geometry()
