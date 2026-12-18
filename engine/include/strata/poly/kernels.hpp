@@ -655,9 +655,16 @@ void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void*
 /// positions token t (at pos + t) attends: every j <= pos + t when sel is null (dense, n_kv <= top_k), or
 /// the n_sel positions of sel's row t (the indexer's top-k; -1 entries are skipped).  One shared k/v head:
 /// k, v are n_kv * dim.  q: rows * n_head * dim; out: rows * n_head * dim.  dim: 1 to 2048.
+/// Lot 9: causal_sel also skips a selected position after the token's own (a prompt batch's future keys, which
+/// the indexer's -inf scores leave in the selection when a row has fewer than top_k valid keys).
 void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t* sel, int n_sel,
                    float* out, int dim, int n_head, int n_kv, float scale, int64_t pos, int rows,
-                   void* stream);
+                   void* stream, bool causal_sel = false);
+/// NemoChonk's expert sub-batching (lot 9).  dst row s = src row idx[s] (rows of row_bytes bytes, a multiple of 4).
+void nc_gather_rows(const void* src, void* dst, const int32_t* idx, int count, size_t row_bytes, void* stream);
+/// acc[t][i] += sum_j w[t * n_used + j] * x[inv[t * n_used + j]][i] (rows of n floats), j in order.
+void nc_moe_sum_sorted(const float* x, const int32_t* inv, const float* w, float* acc, int n, int n_used, int rows,
+                       void* stream);
 /// NemoChonk's FFN activation (lot 5): y[i] = (relu(limit * tanh(x[i] / limit)))^2 — the reference's
 /// build_relu_clamp (llama-graph.cpp: a tanh soft-clamp at `limit`, then the ReLU) squared
 /// (LLM_FFN_RELU_SQR with hparams.relu_clamp = 16).  Not a hard clamp.  x and y: n floats, in place

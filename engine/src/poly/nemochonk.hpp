@@ -338,6 +338,34 @@ private:
     uint64_t xtick_ = 0;            ///< the LRU clock
     uint64_t xhit_ = 0, xmiss_ = 0, xevict_ = 0, xbytes_ = 0;   ///< stats, printed by print_cache_stats()
     bool xgpu_ok_ = false;          ///< every MoE block's types have a native_mmvq_ids kernel
+    // lot 9: the staged expert loader and the expert sub-batching (see gpu_routed_experts)
+    /// Loads the cache chunks of `miss` (block il's experts, in `slot` chunks) from the model file: parallel reads
+    /// into pinned staging buffers (the file cache's large requests, not the mapping's page faults), then
+    /// asynchronous copies to the card, the next group read while the last one copies.
+    void load_experts(Block& B, const std::vector<int>& miss, const std::vector<int>& slot);
+    /// One miss's bytes (up then down) from the file, or the mapping when the file does not hold them, into dst.
+    void read_expert(int worker, const Block& B, int e, uint8_t* dst);
+    /// The grouped products of n >= group_rows_ rows: the (token, expert) pairs sorted by expert, each expert's
+    /// weights read once for up to 8 of its columns (native_mmvq), in windows of at most gcap_pairs_ pairs.
+    void grouped_experts(Block& B, int il, int bi, int n);
+    uint8_t* xstage_[2] = {nullptr, nullptr};   ///< pinned staging, xstage_items_ chunks each
+    void* xstage_ev_[2] = {nullptr, nullptr};   ///< the copy out of a staging buffer (cudaEvent_t)
+    bool xstage_busy_[2] = {false, false};
+    int xstage_items_ = 0;
+    std::vector<void*> xfile_;                  ///< file handles (Windows HANDLEs), a worker's and a file's
+    bool xloader_ = true;                       ///< NC_LOADER=0: the old per-expert copy from the mapping
+    int group_rows_ = 16;                       ///< NC_GROUP_ROWS: rows from which the sorted grouped products run
+    int gcap_pairs_ = 0;                        ///< a window's pairs (the up/activation scratch holds this many)
+    int32_t *d_gidx_ = nullptr, *d_inv_ = nullptr, *h_gidx_ = nullptr, *h_inv_ = nullptr;   ///< pairs sorted by expert
+    void* xg_ = nullptr;                        ///< the latents' Q8_1 rows gathered in the sorted order
+    std::vector<int> xl_miss_, xl_slot_, xl_cnt_, xl_start_, xl_order_;   ///< call scratch (host)
+    std::vector<uint64_t> xl_seen_;
+    uint64_t xl_call_ = 0;
+    // lot 9 (NC_PROF=1): where the routed experts' time goes (ms, summed over calls; the stream is synchronized
+    // between the phases, so the run is slower than without NC_PROF)
+    bool xprof_ = false;
+    double xp_route_ = 0, xp_load_ = 0, xp_comp_ = 0;
+    uint64_t xp_calls_ = 0, xp_rows_ = 0;
 };
 
 }  // namespace strata::poly

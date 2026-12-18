@@ -6134,7 +6134,45 @@ void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t
         throw std::invalid_argument("nc_mqa_attend: 1-2048 selected rows");
     nc_mqa_attend_kernel<<<dim3((unsigned) n_head, (unsigned) rows), 256, 0, cs(stream)>>>(q, k, v, sel, n_sel,
                                                                                            out, dim, n_head, n_kv,
-                                                                                           scale, pos);
+                                                                                           scale, pos, causal_sel);
+}
+
+// ---- NemoChonk's expert sub-batching (lot 9) ----
+
+// dst row s = src row idx[s], rows of `words` 32-bit words (a Q8_1 vector's bytes): the latents of the tokens a
+// call's (token, expert) pairs read, in the pairs' order sorted by expert.  A block a row.
+__global__ void nc_gather_rows_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
+                                      const int32_t* __restrict__ idx, size_t words) {
+    const uint32_t* from = src + (size_t) idx[blockIdx.x] * words;
+    uint32_t* to = dst + (size_t) blockIdx.x * words;
+    for (size_t i = threadIdx.x; i < words; i += blockDim.x) to[i] = from[i];
+}
+
+// acc[t][i] += sum_j w[t * n_used + j] * x[inv[t * n_used + j]][i], the sum in the slot order j = 0 .. n_used - 1
+// (moe_sum_kernel's order) over the products the experts left in x in their SORTED order: inv maps a pair
+// (token t, slot j) to its row.  A token's sum is the same whatever the other rows of the call are.
+__global__ void nc_moe_sum_sorted_kernel(const float* __restrict__ x, const int32_t* __restrict__ inv,
+                                         const float* __restrict__ w, float* __restrict__ acc, int n, int n_used) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t first = size_t(blockIdx.y) * n_used;
+    float s = 0.0f;
+    for (int k = 0; k < n_used; ++k) s += w[first + k] * x[(size_t) inv[first + k] * n + i];
+    acc[size_t(blockIdx.y) * n + i] += s;
+}
+
+void nc_gather_rows(const void* src, void* dst, const int32_t* idx, int count, size_t row_bytes, void* stream) {
+    if (count <= 0) return;
+    if (row_bytes % 4 != 0) throw std::invalid_argument("nc_gather_rows: rows of whole 32-bit words");
+    nc_gather_rows_kernel<<<count, 128, 0, cs(stream)>>>((const uint32_t*) src, (uint32_t*) dst, idx, row_bytes / 4);
+}
+
+void nc_moe_sum_sorted(const float* x, const int32_t* inv, const float* w, float* acc, int n, int n_used, int rows,
+                       void* stream) {
+    if (rows <= 0) return;
+    for (int r = 0; r < rows; r += 65535)
+        nc_moe_sum_sorted_kernel<<<dim3(grid(n, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
+            x, inv + (size_t) r * n_used, w + (size_t) r * n_used, acc + (size_t) r * n, n, n_used);
 }
 
 // ---- NemoChonk's FFN activation (lot 5) ----

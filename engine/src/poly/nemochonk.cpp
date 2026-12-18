@@ -25,6 +25,13 @@
 // the GPU grouped path (gpu_routed_experts): a global LRU pool of expert slots carried by this class (the
 // core's Layer.slot machinery is gated on L.moe, kept false), the grouped products through the core's
 // native_mmvq_ids — the same launch moe_card uses for the other architectures.
+#include <chrono>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "nemochonk.hpp"
 
 #include "runtime.hpp"
@@ -317,6 +324,10 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
 
 NemoChonk::~NemoChonk() {
     print_cache_stats();
+#ifdef _WIN32
+    for (void* h : xfile_)
+        if (h && h != INVALID_HANDLE_VALUE) CloseHandle((HANDLE) h);
+#endif
 }
 
 void NemoChonk::print_cache_stats() const {
@@ -333,6 +344,11 @@ void NemoChonk::print_cache_stats() const {
                  (unsigned long long) xmiss_, (unsigned long long) xevict_,
                  (unsigned long long) (xbytes_ >> 20),
                  (xhit_ + xmiss_) ? 100.0 * (double) xhit_ / (double) (xhit_ + xmiss_) : 0.0);
+    if (xprof_)
+        std::fprintf(stderr,
+                     "nemochonk: NC_PROF routed experts: %llu calls, %llu rows; route+ids %.0f ms, loads (H2D) %.0f ms, "
+                     "grouped products %.0f ms\n",
+                     (unsigned long long) xp_calls_, (unsigned long long) xp_rows_, xp_route_, xp_load_, xp_comp_);
 }
 
 void NemoChonk::not_implemented(const char* what) const {
@@ -566,6 +582,18 @@ void NemoChonk::alloc_caches() {
     // isolation, not a fix - the padding is kept, harmless: 1 MiB.)
     if (draft_ && !d_logits_)
         d_logits_ = (float*) dmalloc(((size_t) n_vocab_ + 4096) * sizeof(float), "the draft's logits");
+    // Lot 9: the sorted pair indices of grouped_experts() (pinned on the host, a copy on the card).
+    if (!d_gidx_) {
+        const size_t pairs = (size_t) rows_ * geo_.n_used;
+        d_gidx_ = (int32_t*) dmalloc(pairs * sizeof(int32_t), "scratch");
+        d_inv_ = (int32_t*) dmalloc(pairs * sizeof(int32_t), "scratch");
+        h_gidx_ = (int32_t*) hmalloc(pairs * sizeof(int32_t), "pinned memory");
+        h_inv_ = (int32_t*) hmalloc(pairs * sizeof(int32_t), "pinned memory");
+        const char* gr = std::getenv("NC_GROUP_ROWS");
+        group_rows_ = gr && *gr ? std::max(1, std::atoi(gr)) : 16;
+        const char* ld = std::getenv("NC_LOADER");
+        xloader_ = !(ld && *ld == '0');
+    }
     // The CPU experts' pinned bounce buffers (lot 5b): the latent rows and the router's selection down,
     // the routed experts' output up.
     if (!h_lat_) h_lat_ = (float*) hmalloc((size_t) rows_ * geo_.latent * sizeof(float), "pinned memory");
@@ -655,12 +683,17 @@ void NemoChonk::assign_scratch() {
     // runs in place; the grouped down projections hold rows * n_used * latent floats.  The Q8_1 bounce
     // buffers are carved as floats (fbuf's unit), enough floats for the bytes native_q8_1_bytes gives.
     const size_t rr = n * (size_t) geo_.n_used;
-    ff_gup_ = fbuf(rr * (size_t) n_ff_exp_);       // the grouped up projections + activation in place
-    ff_gdown_ = fbuf(rr * (size_t) geo_.latent);   // the grouped down projections
+    // Lot 9: the up/activation scratch holds a WINDOW of pairs (grouped_experts() walks the sorted pairs in
+    // windows), 8,192 at most whatever the prompt batch: at 4,096 rows the whole 40,960 pairs would be 1 GiB.
+    const size_t rw = std::min<size_t>(rr, 8192);
+    gcap_pairs_ = (int) rw;
+    ff_gup_ = fbuf(rw * (size_t) n_ff_exp_);       // the grouped up projections + activation in place
+    ff_gdown_ = fbuf(rr * (size_t) geo_.latent);   // the grouped down projections (every pair, sorted order)
     const size_t q8_lat_floats = (kernels::native_q8_1_bytes(geo_.latent) + 3) / 4;
     const size_t q8_act_floats = (kernels::native_q8_1_bytes(n_ff_exp_) + 3) / 4;
     xq_lat_ = fbuf(n * q8_lat_floats);             // the latents quantized to Q8_1
-    q8_act_ = fbuf(rr * q8_act_floats);            // the grouped activations quantized to Q8_1
+    xg_ = fbuf(rr * q8_lat_floats);                // lot 9: the latents' rows gathered in the sorted pair order
+    q8_act_ = fbuf(rw * q8_act_floats);            // the grouped activations quantized to Q8_1
 }
 
 // The recurrent block's mixer on xn_ (the HC read, normed): the projections, the short conv over each
@@ -1157,6 +1190,16 @@ void NemoChonk::ensure_cache_allocated() {
         ck(cudaMemsetAsync(B.d_xtable, 0, (size_t) geo_.n_expert * sizeof(void*), cs(st_)),
            "nemochonk: clear the expert table");
     }
+    // Lot 9: two pinned staging buffers of 24 chunks for load_experts() (about 160 MiB in all)
+    if (xloader_) {
+        xstage_items_ = 24;
+        for (int i = 0; i < 2; ++i) {
+            xstage_[i] = (uint8_t*) hmalloc((size_t) xstage_items_ * xchunk_bytes_, "pinned memory");
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "nemochonk: staging event");
+            xstage_ev_[i] = ev;
+        }
+    }
     std::fprintf(stderr,
                  "nemochonk: expert cache (lot 5c): %zu chunks of %zu bytes (%zu MiB arena, cap %zu MiB, "
                  "%zu MiB free) over %zu MoE blocks, %d experts each\n",
@@ -1230,55 +1273,289 @@ uint8_t* NemoChonk::expert_in_vram(Block& B, int il, int e) {
     return S.ptr;
 }
 
+// One miss's bytes (up then down) into dst: from the model's file through the file cache (Windows: the
+// cache reads ahead in large requests, 3.2 GB/s where the mapping's page faults read a few pages at a time,
+// 0.5 GB/s measured here), else, or when the file does not hold the span (the draft's own file), copied
+// from the mapping.  `worker` indexes this thread's file handles.
+void NemoChonk::read_expert(int worker, const Block& B, int e, uint8_t* dst) {
+    const uint8_t* const src[2] = {B.exp_up + (size_t) e * B.up_stride, B.exp_down + (size_t) e * B.down_stride};
+    const size_t len[2] = {B.up_stride, B.down_stride};
+    for (int part = 0; part < 2; ++part) {
+        uint8_t* to = dst + (part ? B.up_stride : 0);
+        bool done = false;
+#ifdef _WIN32
+        const auto [file, off] = gg_->place(src[part]);
+        if (file >= 0) {
+            const size_t nfiles = gg_->paths().size();
+            void*& hh = xfile_[(size_t) worker * nfiles + (size_t) file];
+            if (!hh)
+                hh = CreateFileA(gg_->paths()[(size_t) file].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, 0, nullptr);
+            if (hh && hh != INVALID_HANDLE_VALUE) {
+                done = true;
+                for (size_t at = 0; at < len[part] && done; ) {
+                    OVERLAPPED o{};
+                    o.Offset = (DWORD) (off + at);
+                    o.OffsetHigh = (DWORD) ((off + at) >> 32);
+                    DWORD got = 0;
+                    const DWORD want = (DWORD) std::min<size_t>(len[part] - at, size_t(1) << 22);
+                    if (!ReadFile((HANDLE) hh, to + at, want, &got, &o) || got == 0) done = false;
+                    else at += got;
+                }
+            }
+        }
+#endif
+        if (!done) std::memcpy(to, src[part], len[part]);
+    }
+}
+
+// Loads the cache chunks of `miss` (the experts of block B, `slot[i]` the chunk of miss[i]).  A few misses
+// are copied straight from the mapping.  Many (a prompt batch's: up to every expert of the block) go through
+// two pinned staging buffers: a group of misses is read in parallel by the CPU threads, its copies to the card
+// are queued (asynchronous, from pinned memory) and the next group is read into the other buffer meanwhile.
+void NemoChonk::load_experts(Block& B, const std::vector<int>& miss, const std::vector<int>& slot) {
+    const size_t bytes = B.up_stride + B.down_stride;
+    xbytes_ += bytes * miss.size();
+    if (miss.size() < 4 || !xstage_[0]) {
+        for (size_t i = 0; i < miss.size(); ++i) {
+            XSlot& S = xslots_[(size_t) slot[i]];
+            ck(cudaMemcpyAsync(S.ptr, B.exp_up + (size_t) miss[i] * B.up_stride, B.up_stride, cudaMemcpyHostToDevice,
+                               cs(st_)), "nemochonk: load an expert's up bytes");
+            ck(cudaMemcpyAsync(S.ptr + B.up_stride, B.exp_down + (size_t) miss[i] * B.down_stride, B.down_stride,
+                               cudaMemcpyHostToDevice, cs(st_)), "nemochonk: load an expert's down bytes");
+        }
+        return;
+    }
+    const int nt = std::max(1, std::min(threads() > 0 ? threads() : 1, 8));
+#ifdef _WIN32
+    if (xfile_.empty()) xfile_.assign((size_t) 8 * std::max<size_t>(1, gg_->paths().size()), nullptr);
+#endif
+    int buf = 0;
+    for (size_t g0 = 0; g0 < miss.size(); g0 += (size_t) xstage_items_) {
+        const int m = (int) std::min<size_t>((size_t) xstage_items_, miss.size() - g0);
+        if (xstage_busy_[buf]) ck(cudaEventSynchronize((cudaEvent_t) xstage_ev_[buf]), "nemochonk: staging buffer");
+        uint8_t* stage = xstage_[buf];
+        const int w = std::min(nt, m);
+        on_threads(w, [&](int t) {
+            for (int i = t; i < m; i += w)
+                read_expert(t, B, miss[g0 + (size_t) i], stage + (size_t) i * xchunk_bytes_);
+        });
+        for (int i = 0; i < m; ++i)
+            ck(cudaMemcpyAsync(xslots_[(size_t) slot[g0 + (size_t) i]].ptr, stage + (size_t) i * xchunk_bytes_, bytes,
+                               cudaMemcpyHostToDevice, cs(st_)), "nemochonk: copy an expert to the card");
+        ck(cudaEventRecord((cudaEvent_t) xstage_ev_[buf], cs(st_)), "nemochonk: staging event");
+        xstage_busy_[buf] = true;
+        buf ^= 1;
+    }
+}
+
+// The routed experts of n >= group_rows_ rows, sorted by expert (lot 9, the sub-batching of Basalt #3131 with a
+// different mechanism).  native_mmvq_ids runs a product for every (token, expert) pair and reads the expert's
+// bytes for each of them: a 1,024-row batch reads 10,240 expert slots where 512 experts exist.  Here the pairs
+// are counting-sorted by expert on the host (the ids are there for the cache anyway), the latents' Q8_1 rows are
+// gathered in that order, and each expert's matrix is read once for up to 8 of its columns (native_mmvq: each
+// column comes out as it would alone).  The sorted array is walked in windows of gcap_pairs_ pairs so the
+// up/activation scratch stays small whatever the batch; the products stay in the sorted order and
+// nc_moe_sum_sorted sums them back per token in slot order.
+void NemoChonk::grouped_experts(Block& B, int il, int bi, int n) {
+    const int d = geo_.latent, f = geo_.ff_exp[(size_t) il], k = geo_.n_used, ne = geo_.n_expert;
+    const int rr = n * k;
+    xl_cnt_.assign((size_t) ne + 1, 0);
+    for (int p = 0; p < rr; ++p) ++xl_cnt_[(size_t) h_ids_[p] + 1];
+    xl_start_.assign((size_t) ne + 1, 0);
+    for (int e = 0; e < ne; ++e) xl_start_[(size_t) e + 1] = xl_start_[(size_t) e] + xl_cnt_[(size_t) e + 1];
+    std::vector<int>& fill = xl_cnt_;   // reused as the write cursor
+    for (int e = 0; e < ne; ++e) fill[(size_t) e] = xl_start_[(size_t) e];
+    for (int p = 0; p < rr; ++p) {
+        const int s = fill[(size_t) h_ids_[p]]++;
+        h_gidx_[s] = p / k;   // the token whose latent sorted row s reads
+        h_inv_[p] = s;        // the sorted row of pair p
+    }
+    ck(cudaMemcpyAsync(d_gidx_, h_gidx_, (size_t) rr * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+       "nemochonk: sorted pairs to the card");
+    ck(cudaMemcpyAsync(d_inv_, h_inv_, (size_t) rr * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+       "nemochonk: pair inverse to the card");
+    const size_t qd = kernels::native_q8_1_bytes(d), qf = kernels::native_q8_1_bytes(f);
+    nc_gather_rows(xq_lat_, xg_, d_gidx_, rr, qd, st_);
+    // the sorted pairs in windows
+    for (int w0 = 0; w0 < rr; w0 += gcap_pairs_) {
+        const int w1 = std::min(rr, w0 + gcap_pairs_), cntw = w1 - w0;
+        // the experts that have a pair in [w0, w1): the segments of the sorted array
+        const auto each_segment = [&](const auto& fn) {
+            int e = (int) (std::upper_bound(xl_start_.begin(), xl_start_.end(), w0) - xl_start_.begin()) - 1;
+            for (; e < ne && xl_start_[(size_t) e] < w1; ++e) {
+                const int a = std::max(w0, xl_start_[(size_t) e]), b = std::min(w1, xl_start_[(size_t) e + 1]);
+                if (b > a) fn(e, a, b);
+            }
+        };
+        each_segment([&](int e, int a, int b) {
+            const uint8_t* wgt = xslots_[(size_t) xmap_[(size_t) bi * ne + e]].ptr;
+            for (int c = a; c < b; c += 8)
+                kernels::native_mmvq((int) B.up_type, wgt, (const uint8_t*) xg_ + (size_t) c * qd,
+                                     ff_gup_ + (size_t) (c - w0) * f, d, f, std::min(8, b - c), st_);
+        });
+        nc_relu_sq_clamp(ff_gup_, ff_gup_, cntw * f, 16.0f, st_);
+        kernels::native_quantize_q8_1(ff_gup_, q8_act_, cntw * f, 1, st_);
+        each_segment([&](int e, int a, int b) {
+            const uint8_t* wgt = xslots_[(size_t) xmap_[(size_t) bi * ne + e]].ptr + B.up_stride;
+            for (int c = a; c < b; c += 8)
+                kernels::native_mmvq((int) B.down_type, wgt, (const uint8_t*) q8_act_ + (size_t) (c - w0) * qf,
+                                     ff_gdown_ + (size_t) c * d, f, d, std::min(8, b - c), st_);
+        });
+    }
+    ck(cudaMemsetAsync(ff_routed_, 0, (size_t) n * d * sizeof(float), cs(st_)), "nemochonk: clear the routed output");
+    nc_moe_sum_sorted(ff_gdown_, d_inv_, r_w_, ff_routed_, d, k, n, st_);
+}
+
 // The routed experts on the GPU through the VRAM expert cache (lot 5c).  The router's selection (r_ids_,
 // r_w_, on the card) comes down to pinned host memory for the cache lookup; every selected expert is
-// ensured in VRAM (expert_in_vram: hit, or load from the mapped file with LRU eviction); then the grouped
-// products run on the card through the core's native_mmvq_ids — the same launch moe_card uses for the
-// other architectures — with the latents and the activations quantized to Q8_1, the squared-ReLU clamp 16
-// in place between the up and the down, and moe_sum's weighted combination into ff_routed_.
+// ensured in VRAM; then the products run on the card, the latents and the activations quantized to Q8_1, the
+// squared-ReLU clamp 16 in place between the up and the down, and the weighted combination into ff_routed_.
 //
-// The up projection reads each token's latent (shared by its n_used experts: x_every = n_used); the down
-// projection reads each (token, expert) pair's own activation row (x_every = 1).  The expert's down bytes
-// sit at + up_stride in its cache chunk (MmvqIds::offset).
+// Lot 9: the lookup is planned for the whole call before anything loads (hits' ticks refreshed first, so the
+// victims are never experts this call reads), the misses are loaded by load_experts() (parallel reads, staged
+// pinned copies), a block's device table is uploaded once instead of an entry at a time, and n >= group_rows_
+// rows run the sorted grouped products (grouped_experts()) where fewer rows (decode, a window's verification)
+// run the pair-by-pair native_mmvq_ids of lot 5c, whose bits a token alone gets.
+//
+// The pair-by-pair path's up projection reads each token's latent (shared by its n_used experts: x_every =
+// n_used); the down projection reads each pair's own activation row (x_every = 1).  The expert's down bytes sit
+// at + up_stride in its cache chunk (MmvqIds::offset).
 void NemoChonk::gpu_routed_experts(Block& B, int il, int n) {
     ensure_cache_allocated();
     if (!xarena_) {   // the cache could not be allocated (no free VRAM): fall back to the CPU path
         cpu_routed_experts(B, il, n);
         return;
     }
-    const int d = geo_.latent, f = geo_.ff_exp[(size_t) il], k = geo_.n_used;
+    const int d = geo_.latent, f = geo_.ff_exp[(size_t) il], k = geo_.n_used, ne = geo_.n_expert;
     const int rr = n * k;
+    using PClock = std::chrono::steady_clock;
+    static const bool prof = [] { const char* v = std::getenv("NC_PROF"); return v && *v == '1'; }();
+    xprof_ = prof;
+    PClock::time_point p0{}, p1{}, p2{}, p3{};
+    if (prof) {
+        ck(cudaStreamSynchronize(cs(st_)), "nemochonk: prof");
+        p0 = PClock::now();
+    }
     // The router's selection down to pinned host memory for the cache lookup.
     ck(cudaMemcpyAsync(h_ids_, r_ids_, (size_t) rr * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
        "nemochonk: router ids to host");
     ck(cudaStreamSynchronize(cs(st_)), "nemochonk: router ids to host");
-    // Ensure every selected expert is in VRAM (the cache loads the misses, evicting LRU).
-    for (int t = 0; t < n; ++t)
-        for (int j = 0; j < k; ++j) {
-            const int e = h_ids_[(size_t) t * k + j];
-            if (e >= 0 && e < geo_.n_expert) expert_in_vram(B, il, e);
+    if (prof) p1 = PClock::now();
+    int bi = -1;
+    for (size_t i = 0; i < xmoe_blocks_.size(); ++i)
+        if (xmoe_blocks_[i] == il) { bi = (int) i; break; }
+    if (bi < 0) throw std::runtime_error("nemochonk: gpu_routed_experts on a block without a MoE");
+    if (!xloader_) {
+        // NC_LOADER=0: lot 5c's lookup, one expert at a time from the mapping
+        for (int t = 0; t < n; ++t)
+            for (int j = 0; j < k; ++j) {
+                const int e = h_ids_[(size_t) t * k + j];
+                if (e >= 0 && e < ne) expert_in_vram(B, il, e);
+            }
+    } else {
+        // 1. Plan: the hits first (their ticks are refreshed before any victim is picked), then a chunk for
+        //    each miss, in the order the call first meets them.
+        if (xl_seen_.size() != (size_t) ne) xl_seen_.assign((size_t) ne, 0);
+        ++xl_call_;
+        std::vector<int>& miss = xl_miss_;
+        std::vector<int>& slot = xl_slot_;
+        miss.clear();
+        slot.clear();
+        for (int p = 0; p < rr; ++p) {
+            const int e = h_ids_[p];
+            if (e < 0 || e >= ne) continue;
+            if (xmap_[(size_t) bi * ne + e] >= 0) {
+                ++xhit_;
+                xslots_[(size_t) xmap_[(size_t) bi * ne + e]].last = ++xtick_;
+            } else if (xl_seen_[(size_t) e] == xl_call_) {
+                ++xhit_;   // met earlier in this call: it loads once
+            } else {
+                xl_seen_[(size_t) e] = xl_call_;
+                miss.push_back(e);
+                ++xmiss_;
+            }
         }
+        const uint64_t floor_tick = xtick_;   // a chunk touched by this call has a tick above this - never a victim
+        std::vector<char> dirty(xmoe_blocks_.size(), 0);
+        size_t free_at = 0;
+        for (int e : miss) {
+            int victim = -1;
+            for (; free_at < xchunks_; ++free_at)
+                if (xslots_[free_at].il < 0) { victim = (int) free_at++; break; }
+            if (victim < 0) {
+                uint64_t oldest = UINT64_MAX;
+                for (size_t i = 0; i < xchunks_; ++i)
+                    if (xslots_[i].last < oldest) { oldest = xslots_[i].last; victim = (int) i; }
+                if (victim < 0 || oldest > floor_tick)
+                    throw std::runtime_error("nemochonk: a call needs more experts than the cache has chunks");
+                XSlot& out = xslots_[(size_t) victim];
+                int out_bi = -1;
+                for (size_t i = 0; i < xmoe_blocks_.size(); ++i)
+                    if (xmoe_blocks_[i] == out.il) { out_bi = (int) i; break; }
+                if (out_bi >= 0) {
+                    xmap_[(size_t) out_bi * ne + out.e] = -1;
+                    blocks_[(size_t) out.il].h_xtable[(size_t) out.e] = nullptr;
+                    dirty[(size_t) out_bi] = 1;
+                }
+                ++xevict_;
+            }
+            XSlot& S = xslots_[(size_t) victim];
+            S.il = il;
+            S.e = e;
+            S.last = ++xtick_;
+            xmap_[(size_t) bi * ne + e] = victim;
+            B.h_xtable[(size_t) e] = S.ptr;
+            dirty[(size_t) bi] = 1;
+            slot.push_back(victim);
+        }
+        // 2. Load the misses, 3. publish the tables that changed (one copy a block, not one an expert).
+        if (!miss.empty()) load_experts(B, miss, slot);
+        for (size_t b = 0; b < dirty.size(); ++b)
+            if (dirty[b]) {
+                Block& DB = blocks_[(size_t) xmoe_blocks_[b]];
+                ck(cudaMemcpyAsync(DB.d_xtable, DB.h_xtable.data(), (size_t) ne * sizeof(void*), cudaMemcpyHostToDevice,
+                                   cs(st_)), "nemochonk: publish the expert table");
+            }
+    }
     ck(cudaStreamSynchronize(cs(st_)), "nemochonk: expert cache loads");
+    if (prof) p2 = PClock::now();
     // The latents quantized to Q8_1 (one vector of n * d floats; row t at byte t * q8_1_bytes(d)).
     kernels::native_quantize_q8_1(ff_lat_, xq_lat_, n * d, 1, st_);
-    // The grouped up projections: slot j = (token j/k, expert r_ids_[j]) reads the token's quantized
-    // latent (x_every = k) and writes ff_gup_ + j * f.
-    const kernels::MmvqIds up_ids{B.d_xtable, r_ids_, 0, xq_lat_, kernels::native_q8_1_bytes(d), k, ff_gup_,
-                                  (size_t) f, false, nullptr, false};
-    kernels::native_mmvq_ids((int) B.up_type, up_ids, rr, d, f, st_);
-    // The squared-ReLU clamp 16 in place (the reference's build_relu_clamp + ggml_sqr).
-    nc_relu_sq_clamp(ff_gup_, ff_gup_, rr * f, 16.0f, st_);
-    // The activations quantized to Q8_1 (one vector of rr * f floats; row j at byte j * q8_1_bytes(f)).
-    kernels::native_quantize_q8_1(ff_gup_, q8_act_, rr * f, 1, st_);
-    // The grouped down projections: slot j reads its own activation row (x_every = 1) from the expert's
-    // down bytes (offset up_stride) and writes ff_gdown_ + j * d.
-    const kernels::MmvqIds down_ids{B.d_xtable, r_ids_, B.up_stride, q8_act_, kernels::native_q8_1_bytes(f), 1,
-                                    ff_gdown_, (size_t) d, false, nullptr, false};
-    kernels::native_mmvq_ids((int) B.down_type, down_ids, rr, f, d, st_);
-    // The weighted combination into ff_routed_ (zeroed first: moe_sum accumulates).
-    ck(cudaMemsetAsync(ff_routed_, 0, (size_t) n * d * sizeof(float), cs(st_)),
-       "nemochonk: clear the routed output");
-    moe_sum(ff_gdown_, r_w_, ff_routed_, d, k, n, st_);
+    if (xloader_ && n >= group_rows_ && n * k <= (int) ((size_t) rows_ * k)) {
+        grouped_experts(B, il, bi, n);
+    } else {
+        // The grouped up projections: slot j = (token j/k, expert r_ids_[j]) reads the token's quantized
+        // latent (x_every = k) and writes ff_gup_ + j * f.
+        const kernels::MmvqIds up_ids{B.d_xtable, r_ids_, 0, xq_lat_, kernels::native_q8_1_bytes(d), k, ff_gup_,
+                                      (size_t) f, false, nullptr, false};
+        kernels::native_mmvq_ids((int) B.up_type, up_ids, rr, d, f, st_);
+        // The squared-ReLU clamp 16 in place (the reference's build_relu_clamp + ggml_sqr).
+        nc_relu_sq_clamp(ff_gup_, ff_gup_, rr * f, 16.0f, st_);
+        // The activations quantized to Q8_1 (one vector of rr * f floats; row j at byte j * q8_1_bytes(f)).
+        kernels::native_quantize_q8_1(ff_gup_, q8_act_, rr * f, 1, st_);
+        // The grouped down projections: slot j reads its own activation row (x_every = 1) from the expert's
+        // down bytes (offset up_stride) and writes ff_gdown_ + j * d.
+        const kernels::MmvqIds down_ids{B.d_xtable, r_ids_, B.up_stride, q8_act_, kernels::native_q8_1_bytes(f), 1,
+                                        ff_gdown_, (size_t) d, false, nullptr, false};
+        kernels::native_mmvq_ids((int) B.down_type, down_ids, rr, f, d, st_);
+        // The weighted combination into ff_routed_ (zeroed first: moe_sum accumulates).
+        ck(cudaMemsetAsync(ff_routed_, 0, (size_t) n * d * sizeof(float), cs(st_)),
+           "nemochonk: clear the routed output");
+        moe_sum(ff_gdown_, r_w_, ff_routed_, d, k, n, st_);
+    }
+    if (prof) {
+        ck(cudaStreamSynchronize(cs(st_)), "nemochonk: prof");
+        p3 = PClock::now();
+        const auto ms = [](PClock::time_point a_, PClock::time_point b_) {
+            return std::chrono::duration<double, std::milli>(b_ - a_).count();
+        };
+        xp_route_ += ms(p0, p1);
+        xp_load_ += ms(p1, p2);
+        xp_comp_ += ms(p2, p3);
+        ++xp_calls_;
+        xp_rows_ += (uint64_t) n;
+    }
 }
 
 // The trunk's tail: write the sublayer's output back into the streams.  Never called for this architecture:
