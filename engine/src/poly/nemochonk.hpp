@@ -11,6 +11,12 @@
 //   nc_idx_score/nc_idx_topk) and the MQA attention (nc_mqa_attend, one shared k/v head) — wired into
 //   layer_head, with the KV and indexer-K caches allocated in alloc_caches.  The FFN/MoE sublayers still
 //   throw the named lot 5 errors.
+// Lot 5 (2026-12-18): the FFN/MoE sublayers, wired inside layer_head (L.moe stays false: the core's MoE
+//   machinery expects load_moe()'s fields, which this architecture does not have — see load_layer).
+//   5a: the dense FFN (up -> squared-ReLU clamp 16 -> down, kernel nc_relu_sq_clamp) and the latent MoE's
+//   router (route_rows's gate 1: sigmoid, the pick on the probabilities + exp_probs_b.bias, the unbiased
+//   probabilities normalized and scaled by expert_weights_scale), latent projections and shared expert.
+//   5b: the routed experts on the CPU from the mapped file (dequant_row + float dots).
 //
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real
@@ -124,7 +130,14 @@ private:
         Dev ffn_up, ffn_down;                           ///< dense FFN blocks
         Dev ffn_gate_inp, ffn_latent_down, ffn_latent_up, ffn_routed_norm, ffn_pre_exp_norm;
         Dev ffn_up_shexp, ffn_down_shexp;               ///< the shared expert
+        Dev probs_b_dev;                                ///< exp_probs_b.bias on the card (routing, lot 5)
         std::vector<float> probs_b;                     ///< exp_probs_b.bias on the host (routing, lot 5)
+        // the routed experts, in the mapped file (lot 5b): up [latent, ff_exp, n_expert] and down
+        // [ff_exp, latent, n_expert], each expert's rows contiguous (validated at load)
+        const uint8_t* exp_up = nullptr;
+        const uint8_t* exp_down = nullptr;
+        uint32_t up_type = 0, down_type = 0;            ///< GGUF type ids (strata::quant::Type's values)
+        size_t up_stride = 0, down_stride = 0;         ///< one expert's bytes in the file
         // the recurrent caches, points into state_ assigned by alloc_caches() (lot 3)
         float* past = nullptr;   ///< the short conv's past inputs, (conv_k - 1) * conv_dim floats
         float* s = nullptr;      ///< the Householder state, n_group * state * state floats
@@ -145,6 +158,20 @@ private:
     /// projections with their LayerNorms, the top-k selection past idx_topk positions, the MQA attention
     /// over the dense or sparse mask, and the output projection — leaving the mixer's output in ao_.
     void run_mqa(Block& B, int il, int n);
+
+    /// The dense FFN sublayer on xn_ (the ffn_norm read, lot 5a): up -> squared-ReLU clamp 16 -> down,
+    /// leaving the output in ao_.
+    void run_dense_ffn(Block& B, int il, int n);
+
+    /// The latent MoE sublayer (lot 5a/5b): the router on the shortcut read (ff_sc_, taken before the
+    /// mixer's write), the latent projection, the shared expert on xn_, the routed experts on the CPU
+    /// from the mapped file (lot 5b) — leaving shared + latent_up(routed_normed) in ao_.
+    void run_moe(Block& B, int il, int n);
+
+    /// The routed experts on the CPU from the mapped file (lot 5b): ff_lat_ (rows * latent, on the card)
+    /// down to pinned host memory, each selected expert's up/activation/down in float from its GGUF
+    /// bytes, weighted into h_routed_, back up to ff_routed_.
+    void cpu_routed_experts(Block& B, int il, int n);
 
     NemochonkGeometry geo_;
     std::vector<NemochonkTensor> inventory_;   ///< the file's expected tensors, from load_geometry()
@@ -167,6 +194,20 @@ private:
     float *iq_score_ = nullptr;                                     ///< the indexer's scores (rows * n_kv)
     int32_t *iq_sel_ = nullptr;                                     ///< the top-k indices (rows * idx_topk)
     int64_t iq_score_rows_ = 0;                                     ///< the score buffer's row capacity
+    // the FFN/MoE sublayer's scratch, carved from the core's arena by assign_scratch() (lot 5)
+    float *ff_sc_ = nullptr;      ///< the MoE router's shortcut read (rows * n_embd), taken pre-mixer-write
+    float *ff_logits_ = nullptr;  ///< the router's logits (rows * n_expert)
+    float *ff_lat_ = nullptr;     ///< the latent projection of the shortcut (rows * latent)
+    float *ff_routed_ = nullptr;  ///< the routed experts' output, normed (rows * latent)
+    float *ff_up_ = nullptr;      ///< an up projection (rows * the widest FFN)
+    float *ff_act_ = nullptr;     ///< the activation's output (rows * the widest FFN)
+    float *ff_shared_ = nullptr;  ///< the shared expert's output (rows * n_embd)
+    int32_t *r_ids_ = nullptr;    ///< the router's selected experts (rows * n_used), dmalloc'd in alloc_caches
+    float *r_w_ = nullptr;        ///< the router's weights (rows * n_used)
+    float *h_lat_ = nullptr;      ///< the latent rows on pinned host memory (D2H, lot 5b)
+    float *h_routed_ = nullptr;   ///< the routed experts' output on pinned host memory (H2D, lot 5b)
+    int32_t *h_ids_ = nullptr;    ///< the router's ids on pinned host memory (D2H, lot 5b)
+    float *h_w_ = nullptr;        ///< the router's weights on pinned host memory (D2H, lot 5b)
 };
 
 }  // namespace strata::poly

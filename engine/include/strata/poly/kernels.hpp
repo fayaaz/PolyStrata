@@ -652,6 +652,11 @@ void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void*
 void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t* sel, int n_sel,
                    float* out, int dim, int n_head, int n_kv, float scale, int64_t pos, int rows,
                    void* stream);
+/// NemoChonk's FFN activation (lot 5): y[i] = (relu(limit * tanh(x[i] / limit)))^2 — the reference's
+/// build_relu_clamp (llama-graph.cpp: a tanh soft-clamp at `limit`, then the ReLU) squared
+/// (LLM_FFN_RELU_SQR with hparams.relu_clamp = 16).  Not a hard clamp.  x and y: n floats, in place
+/// allowed.  limit must be positive.
+void nc_relu_sq_clamp(const float* x, float* y, int n, float limit, void* stream);
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

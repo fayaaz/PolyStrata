@@ -17,8 +17,10 @@
 // layer_head/layer_tail/output_rows.  load_layer() uploads every dense (non-expert) weight to VRAM; the
 // routed experts stay in the mapped file (lot 5) and token_embd stays in the file (the core reads it).
 // Lot 3 runs the recurrent blocks' mixer (HC read -> attn_norm -> Householder -> HC write).  Lot 4 runs the
-// attention blocks' mixer (HC read -> attn_norm -> MQA + lightning indexer -> HC write); the FFN/MoE
-// sublayers (lot 5) still throw their named errors.
+// attention blocks' mixer (HC read -> attn_norm -> MQA + lightning indexer -> HC write).  Lot 5a runs the
+// FFN sublayers inside layer_head (L.moe stays false, so the trunk's moe_shared/layer_tail hooks are never
+// called): the dense blocks' up -> squared-ReLU clamp 16 -> down, and the MoE blocks' router (route_rows's
+// gate 1), latent projections and shared expert; the routed experts are lot 5b's named error.
 #include "nemochonk.hpp"
 
 #include "runtime.hpp"
@@ -275,7 +277,7 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     const MetaValue* arch = g.get("general.architecture");
     if (!arch || arch->s != "nemochonk")
         throw std::runtime_error(path + " is a '" + (arch ? arch->s : "?") +
-                                 "' model: --check-structure knows nemochonk only (lots 1-4)");
+                                 "' model: --check-structure knows nemochonk only (lots 1-5a)");
     const NemochonkGeometry geo = parse_nemochonk_geometry(g);
     const std::vector<NemochonkTensor> inventory = nemochonk_inventory(geo);
     std::fprintf(stderr,
@@ -304,13 +306,14 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     return ok;
 }
 
-// ---- the engine class (lots 1-4: structure, HC trunk + dense upload, Householder + MQA/indexer mixers; lot 5 named) ----
+// ---- the engine class (lots 1-5a: structure, HC trunk + dense upload, Householder + MQA/indexer mixers, FFN/MoE sublayers; routed experts lot 5b) ----
 
 void NemoChonk::not_implemented(const char* what) const {
     throw std::runtime_error(std::string("nemochonk: ") + what +
-                             " is not implemented yet: lots 1-4 (2026-12-18) validate the structure, run the "
-                             "HC trunk, the recurrent Householder mixer and the attention mixer (MQA + "
-                             "lightning indexer); the FFN/MoE sublayers are lot 5. Use "
+                             " is not implemented yet: lots 1-5a (2026-12-18) validate the structure, run the "
+                             "HC trunk, the recurrent Householder mixer, the attention mixer (MQA + "
+                             "lightning indexer), the dense FFN sublayers and the latent MoE's router, "
+                             "latent projections and shared expert; the routed experts are lot 5b. Use "
                              "--check-structure to validate the file without a GPU.");
 }
 
@@ -427,11 +430,12 @@ void NemoChonk::load_layer(int il) {
         B.ffn_pre_exp_norm = f32("ffn_pre_exp_norm.weight", e);
         B.ffn_up_shexp = mat("ffn_up_shexp.weight", e, ffe);
         B.ffn_down_shexp = mat("ffn_down_shexp.weight", ffe, e);
-        // the router bias: host copy for route() (lot 5), as DeepSeek4 does
+        // the router bias: host copy for route() (lot 5), as DeepSeek4 does, and the card copy route_rows reads
         if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) {
             home(*b).payload(*b);
             B.probs_b.resize((size_t) geo_.n_expert);
             std::memcpy(B.probs_b.data(), home(*b).data(*b), (size_t) geo_.n_expert * sizeof(float));
+            B.probs_b_dev = upload(b, blk(il, "exp_probs_b.bias"), geo_.n_expert, 1, kF32);
         }
         // ffn_up_exps / ffn_down_exps (the routed experts) intentionally NOT uploaded: lot 5.
     }
@@ -485,6 +489,9 @@ void NemoChonk::alloc_caches() {
         iq_score_rows_ = std::max<int64_t>(opt_.max_context, 8192);
         iq_score_ = (float*) dmalloc((size_t) rows_ * iq_score_rows_ * sizeof(float), "the indexer scores");
     }
+    // The router's selection (lot 5a): rows_ * n_used ids and weights, persistent across passes.
+    if (!r_ids_) r_ids_ = (int32_t*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(int32_t), "scratch");
+    if (!r_w_) r_w_ = (float*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(float), "scratch");
 }
 
 // The mixers' scratch, carved from the core's arena (sized from this walk): the Householder mixer's
@@ -519,6 +526,16 @@ void NemoChonk::assign_scratch() {
     iq_norm_ = fbuf(n * n_embd_);    // the indexer's query LayerNorm output
     iq_q_ = fbuf(n * (size_t) geo_.idx_heads * geo_.idx_dim);   // the indexer's query projection
     iq_w_ = fbuf(n * geo_.idx_heads);   // the indexer's head weights
+    // Lot 5: the FFN/MoE sublayer's scratch.  The up/activation buffers take the widest FFN of the two
+    // kinds (the dense blocks' n_ff_ and the experts' n_ff_exp_).
+    const size_t fw = (size_t) std::max(n_ff_, n_ff_exp_);
+    ff_sc_ = fbuf(n * n_embd_);          // the MoE router's shortcut read
+    ff_logits_ = fbuf(n * (size_t) geo_.n_expert);   // the router's logits
+    ff_lat_ = fbuf(n * (size_t) geo_.latent);       // the latent projection
+    ff_routed_ = fbuf(n * (size_t) geo_.latent);    // the routed experts' output
+    ff_up_ = fbuf(n * fw);               // an up projection
+    ff_act_ = fbuf(n * fw);              // the activation's output
+    ff_shared_ = fbuf(n * n_embd_);      // the shared expert's output
 }
 
 // The recurrent block's mixer on xn_ (the HC read, normed): the projections, the short conv over each
@@ -606,9 +623,19 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
 // The trunk's head for a block: read the hc streams with the block's attn read weights, norm, and run the
 // mixer.  Lot 3 runs the recurrent blocks' Householder mixer; lot 4 runs the attention blocks' MQA +
 // lightning-indexer mixer.  Both write their output back into the streams (before the FFN read would see
-// them, as the reference's build_trunk does); the FFN sublayer is lot 5, still a named error.
+// them, as the reference's build_trunk does).  Lot 5 runs the FFN sublayer here too — inside layer_head,
+// because the trunk only calls moe_shared()/layer_tail() for layers with L.moe set, and this architecture
+// keeps L.moe false (see load_layer): a MoE block's router shortcut is read from the streams BEFORE the
+// mixer's write (the reference builds it at the top of its loop), the FFN read after it.
 void NemoChonk::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
+    const bool dense = geo_.has_dense(il), moe = geo_.has_moe(il);
+    // Lot 5: a MoE block's router shortcut — the HC read with hc_moe_read, RMSNormed with
+    // ffn_pre_exp_norm — from the streams as they are BEFORE the mixer's write.
+    if (moe) {
+        nc_hc_read(r_, fp(B.hc_moe_read), ff_sc_, n_embd_, n, st_);
+        rms_norm(ff_sc_, fp(B.ffn_pre_exp_norm), ff_sc_, n_embd_, n, rms_eps_, st_);
+    }
     // HC read: cur_ = sum_s hc_attn_read[s] * r_[t][s][:], then RMSNorm with attn_norm into xn_
     nc_hc_read(r_, fp(B.hc_attn_read), cur_, n_embd_, n, st_);
     rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
@@ -619,14 +646,67 @@ void NemoChonk::layer_head(Layer& L, int il, int n) {
         run_householder(B, n);
     // HC write: the mixer's output back into the streams, in place (nc_hc_write of lot 2)
     nc_hc_write(fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, r_, n_embd_, n, st_);
-    if (geo_.has_dense(il) || geo_.has_moe(il))
-        not_implemented("layer_head FFN sublayer (dense ReLU^2 / latent MoE, lot 5)");
+    if (!dense && !moe) return;   // the recurrent blocks with no FFN sublayer (2, 6, 11, ...)
+    // The FFN sublayer (lot 5): the HC read with hc_ffn_read, RMSNormed with ffn_norm — from the streams
+    // as the mixer's write left them (the reference reads it after write(hc_attn_mix, ...)).
+    nc_hc_read(r_, fp(B.hc_ffn_read), cur_, n_embd_, n, st_);
+    rms_norm(cur_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    if (dense)
+        run_dense_ffn(B, il, n);
+    else
+        run_moe(B, il, n);
+    // HC write: the FFN's output back into the streams.
+    nc_hc_write(fp(B.hc_ffn_mix), fp(B.hc_ffn_write), ao_, r_, n_embd_, n, st_);
 }
 
-// The trunk's tail: write the sublayer's output back into the streams.  Reached only once the mixer runs
-// (lots 3-4); the HC write kernel itself is implemented and unit-tested in lot 2.
+// The dense FFN sublayer on xn_ (lot 5a): up -> the squared ReLU (tanh soft-clamp at 16, kernel
+// nc_relu_sq_clamp) -> down, leaving the output in ao_.  The reference's build_ffn with LLM_FFN_RELU_SQR
+// and no gate (up-only).
+void NemoChonk::run_dense_ffn(Block& B, int il, int n) {
+    const int64_t ffd = geo_.ff_dense[(size_t) il];
+    lin(B.ffn_up, xn_, ff_up_, n);
+    nc_relu_sq_clamp(ff_up_, ff_act_, (int)((int64_t) n * ffd), 16.0f, st_);
+    lin(B.ffn_down, ff_act_, ao_, n);
+}
+
+// The latent MoE sublayer (lot 5a/5b).  The reference's build_moe(x, routed): the router logits and the
+// latent projection both read the shortcut (ff_sc_, the ffn_pre_exp_norm read taken before the mixer's
+// write); the experts work in the latent space (up-only, squared ReLU); the shared expert reads xn_ (the
+// ffn_norm read); the output is shared + latent_up(rms_norm(routed)).
+void NemoChonk::run_moe(Block& B, int il, int n) {
+    // The router on the shortcut read: logits, then route_rows's gate 1 — sigmoid probabilities, the
+    // pick on the probabilities + exp_probs_b.bias (router_bias_space "score"), the unbiased
+    // probabilities of the picked experts divided by their sum (ggml's floor under it) and scaled by
+    // expert_weights_scale.  ids and weights land on the card (r_ids_, r_w_).
+    lin(B.ffn_gate_inp, ff_sc_, ff_logits_, n);
+    route_rows(ff_logits_, geo_.n_expert, geo_.n_used, n, 1, 1.0f, fp(B.probs_b_dev), nullptr, geo_.w_norm,
+               geo_.w_scale, r_ids_, r_w_, st_);
+    // The latent projection of the shortcut read.
+    lin(B.ffn_latent_down, ff_sc_, ff_lat_, n);
+    // The shared expert on xn_: up -> squared ReLU -> down (up-only, as the dense FFN).
+    const int64_t ffe = geo_.ff_exp[(size_t) il];
+    lin(B.ffn_up_shexp, xn_, ff_up_, n);
+    nc_relu_sq_clamp(ff_up_, ff_act_, (int)((int64_t) n * ffe), 16.0f, st_);
+    lin(B.ffn_down_shexp, ff_act_, ff_shared_, n);
+    // The routed experts (lot 5b): on the CPU from the mapped file, into ff_routed_.
+    cpu_routed_experts(B, il, n);
+    // The routed output's RMSNorm in the latent space, latent_up back to n_embd, plus the shared expert.
+    rms_norm(ff_routed_, fp(B.ffn_routed_norm), ff_routed_, geo_.latent, n, rms_eps_, st_);
+    lin(B.ffn_latent_up, ff_routed_, ao_, n);
+    axpy(ff_shared_, 1.0f, ao_, (int)((int64_t) n * n_embd_), true, st_);
+}
+
+// The routed experts (lot 5b): on the CPU from the mapped file.  Lot 5a leaves the named error here.
+void NemoChonk::cpu_routed_experts(Block& B, int il, int n) {
+    (void) B; (void) il; (void) n;
+    not_implemented("routed experts (CPU from the mapped file, lot 5b)");
+}
+
+// The trunk's tail: write the sublayer's output back into the streams.  Never called for this architecture:
+// the trunk only calls layer_tail() for layers with L.moe set, and NemoChonk keeps L.moe false (see
+// load_layer) — the whole sublayer, FFN included, runs inside layer_head (lot 5).
 void NemoChonk::layer_tail(Layer&, int, int) {
-    not_implemented("layer_tail (mixer outputs, lots 3-5)");
+    not_implemented("layer_tail (unreached: L.moe stays false, the sublayer runs in layer_head)");
 }
 
 // The model's output for `rows` tokens from row `first`: the head read of the streams (hc_head_read weighted
@@ -636,9 +716,13 @@ void NemoChonk::output_rows(int first, int rows, float* h) {
     rms_norm(cur_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
 }
 
+// The router and shared-expert hooks: never called for this architecture (the trunk gates them on L.moe,
+// which stays false — see load_layer); the routing runs inside layer_head via route_rows (lot 5a).
 void NemoChonk::route(int, const float*, int32_t, int*, float*, float*) const {
-    not_implemented("route (sigmoid + bias + norm + scale, lot 5)");
+    not_implemented("route (unreached: L.moe stays false, the router runs in layer_head, lot 5a)");
 }
-void NemoChonk::moe_shared(const Layer&, int, int) { not_implemented("moe_shared (shared expert ReLU^2, lot 5)"); }
+void NemoChonk::moe_shared(const Layer&, int, int) {
+    not_implemented("moe_shared (unreached: L.moe stays false, the shared expert runs in layer_head, lot 5a)");
+}
 
 }  // namespace strata::poly

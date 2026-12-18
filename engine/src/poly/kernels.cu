@@ -6126,6 +6126,31 @@ void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t
                                                                                            scale, pos);
 }
 
+// ---- NemoChonk's FFN activation (lot 5) ----
+//
+// The reference (llama.cpp's llama-graph.cpp build_relu_clamp, used by LLM_FFN_RELU_SQR with
+// hparams.relu_clamp = 16.0f) activates an up projection as: x -> limit * tanh(x / limit) -> relu -> square.
+// The tanh soft-clamps (it is not a hard clamp), the ReLU zeroes the negatives, the square follows.
+
+// y[i] = (relu(limit * tanh(x[i] / limit)))^2 for i < n.  limit a power of two keeps x / limit and
+// limit * tanh(...) bitwise the reference's x * (1 / limit) and tanh(...) * limit.
+__global__ void nc_relu_sq_clamp_kernel(const float* __restrict__ x, float* __restrict__ y, int n,
+                                        float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = limit * tanhf(x[i] / limit);
+    const float r = v > 0.0f ? v : 0.0f;
+    y[i] = r * r;
+}
+
+void nc_relu_sq_clamp(const float* x, float* y, int n, float limit, void* stream) {
+    if (n <= 0) return;
+    if (!(limit > 0.0f)) throw std::invalid_argument("nc_relu_sq_clamp: a positive limit");
+    nc_relu_sq_clamp_kernel<<<grid(size_t(n), 256), 256, 0, cs(stream)>>>(x, y, n, limit);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("nc_relu_sq_clamp: ") + cudaGetErrorString(e));
+}
+
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
                       int channels, int rows, void* stream) {
     if (rows <= 0) return;
