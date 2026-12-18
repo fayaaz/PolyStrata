@@ -5822,6 +5822,95 @@ void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* d
                              stream);
 }
 
+// ---- NemoChonk's Householder recurrent mixer (r steps a token, the gated delta net op underneath) ----
+//
+// The reference (llama.cpp's src/models/nemochonk.cpp build_gdp, master 752103e9) runs each token as r = 3
+// sub-steps of ggml's gated_delta_net op: the decay g on the first sub-step only (exp(0) = 1 after), the query
+// read on the last one only (zero before), and r keys, values and betas of their own.  The value head is v
+// wide inside the op's square d x d state, in the low v rows; the output is read back from the low v rows of
+// the last sub-step.  The op's recurrence is gdn_step's own (the same state layout s[j * d + i] = S[i][j], the
+// same decay-then-delta update, the 1/sqrt(d) folded into the query's norm), so its kernels are reused here;
+// what is new is the expansion of a token into its r op rows and the output epilogue.
+
+// A token's conv outputs become r op rows of gdn_step's qkv layout, with the op's gates beside them.  Row
+// pos * r + step holds [q: h * d][k: h * d][v: h * d]: the query zero but at the last step, the step's key,
+// and the step's values in the low v of each head's d (zero above, the square state the op expects).  decay
+// is exp(softplus(alpha + dt) * a) on the first step (clamped to [decay_min, 0] when decay_min < 0, as the
+// reference does) and 1 after; share is sigmoid(beta) of the step.  qm, km, vm are the conv's outputs, a
+// token's q channels then its r steps of k channels then of v channels, each step head-major.
+__global__ void nc_hh_expand_kernel(const float* __restrict__ qm, const float* __restrict__ km,
+                                    const float* __restrict__ vm, const float* __restrict__ alpha,
+                                    const float* __restrict__ beta, const float* __restrict__ dt,
+                                    const float* __restrict__ a, float* __restrict__ qkv,
+                                    float* __restrict__ decay, float* __restrict__ share, int d, int v, int h,
+                                    int r, float decay_min) {
+    const int row = blockIdx.x, pos = row / r, step = row % r;
+    const int hd = h * d, hv = h * v;
+    float* q = qkv + (size_t) row * 3 * hd;
+    const float* qp = qm + (size_t) pos * hd;
+    const float* kp = km + ((size_t) pos * r + step) * hd;
+    const float* vp = vm + ((size_t) pos * r + step) * hv;
+    for (int c = threadIdx.x; c < hd; c += blockDim.x) {
+        q[c] = step == r - 1 ? qp[c] : 0.0f;
+        q[hd + c] = kp[c];
+        const int i = c % d;
+        q[2 * hd + c] = i < v ? vp[(size_t) (c / d) * v + i] : 0.0f;
+    }
+    for (int c = threadIdx.x; c < h; c += blockDim.x) {
+        float g = alpha[(size_t) pos * h + c] + dt[c];
+        g = (g > 20.0f ? g : logf(1.0f + expf(g))) * a[c];
+        if (decay_min < 0.0f) g = fminf(fmaxf(g, decay_min), 0.0f);
+        decay[(size_t) row * h + c] = step == 0 ? expf(g) : 1.0f;
+        share[(size_t) row * h + c] = sigmoid(beta[((size_t) pos * r + step) * h + c]);
+    }
+}
+
+// The mixer's output epilogue, a block a token and value head of v threads: the last sub-step's row, its low
+// v values, times the silu of the gate's projection, RMS-normed over the v values (the reference's rms_norm
+// over the value head, eps inside the sqrt), times the output norm.  gated lies token-major, head-major.
+__global__ void nc_hh_out_kernel(const float* __restrict__ out, const float* __restrict__ gate,
+                                 const float* __restrict__ o_norm, float* __restrict__ gated, int d, int v,
+                                 int h, int r, float rms_eps) {
+    __shared__ float part[8];
+    const int pos = blockIdx.x / h, hidx = blockIdx.x % h, j = threadIdx.x;
+    const float* o = out + ((size_t) pos * r + (r - 1)) * ((size_t) h * d) + (size_t) hidx * d;
+    const float z = gate[(size_t) blockIdx.x * v + j];
+    const float val = o[j] * (z * sigmoid(z));
+    const float ss = block_sum(val * val, part);
+    const float scale = 1.0f / sqrtf(ss / float(v) + rms_eps);
+    gated[(size_t) blockIdx.x * v + j] = val * scale * o_norm[(size_t) hidx * v + j];
+}
+
+// The Householder mixer's recurrent step over `rows` tokens: the expansion, the queries' and keys' L2 norms
+// (gdn_norm_kernel, which also folds the op's 1/sqrt(d) output scale into the query), the delta-rule state
+// update over the rows * r op rows (gdn_step's own state kernel, one decay and share a head an op row), and
+// the output epilogue into gated (rows * h * v).  qm/km/vm: the conv's outputs; alpha/beta: the gates'
+// projections (rows * h, rows * r * h); dt, a: h each; gate: the output gate's projection (rows * h * v);
+// o_norm: h * v.  s: the h * d * d state, updated.  qkv, decay, share, out: scratch of rows * r op rows.
+void nc_hh_step(const float* qm, const float* km, const float* vm, const float* alpha, const float* beta,
+                const float* dt, const float* a, const float* gate, const float* o_norm, float* qkv,
+                float* decay, float* share, float* s, float* out, float* gated, int d, int v, int h, int r,
+                int rows, float l2_eps, float rms_eps, float decay_min, void* stream) {
+    if (d % WARP != 0 || d > 256) throw std::invalid_argument("nc_hh_step: a head of 32 to 256 values, in 32s");
+    if (v % WARP != 0 || v > d) throw std::invalid_argument("nc_hh_step: a value head of 32 to d values, in 32s");
+    if (r < 1 || rows < 1 || h < 1) throw std::invalid_argument("nc_hh_step: positive rows, steps and heads");
+    const size_t hd = (size_t) h * d, row_n = 3 * hd;
+    const int op_rows = rows * r;
+    nc_hh_expand_kernel<<<op_rows, 256, 0, cs(stream)>>>(qm, km, vm, alpha, beta, dt, a, qkv, decay, share, d, v,
+                                                          h, r, decay_min);
+    gdn_norm_kernel<<<op_rows * h, d, 0, cs(stream)>>>(qkv, d, h, row_n, l2_eps);
+    const int columns = std::min(d, 1024 / WARP);
+    const int blocks = h * ((d + columns - 1) / columns), threads = columns * WARP;
+    switch (d / WARP) {
+    case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
+    case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
+    case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
+    case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
+    default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0);
+    }
+    nc_hh_out_kernel<<<rows * h, v, 0, cs(stream)>>>(out, gate, o_norm, gated, d, v, h, r, rms_eps);
+}
+
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
                       int channels, int rows, void* stream) {
     if (rows <= 0) return;

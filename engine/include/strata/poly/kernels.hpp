@@ -619,6 +619,22 @@ void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, co
 void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                            int n_head, int k_heads, int rows, float norm_eps, void* stream);
+/// NemoChonk's Householder recurrent mixer (lot 3 of its port): each token runs r sub-steps of the gated delta
+/// net op — the decay on the first sub-step only, the query read on the last one only, r keys, values and
+/// betas of their own — with the value head v wide in the low v rows of the op's square d x d state and the
+/// output read back from the low v rows of the last sub-step.  Reuses gdn_step's norm and state kernels (the
+/// same recurrence and state layout); adds the token-to-op-rows expansion and the output epilogue.
+/// qm, km, vm: the short conv's outputs, a token's h * d query channels, then its r steps of h * d key
+/// channels, then of h * v value channels, each step head-major.  alpha, beta: the decay's and share's
+/// projections (rows * h, rows * r * h, beta step-major); dt, a: h each.  gate: the output gate's projection
+/// (rows * h * v); o_norm: h * v.  s: the h * d * d state, updated.  qkv, decay, share, out: scratch of
+/// rows * r op rows (qkv 3 * h * d an op row, out h * d).  gated: the output, rows * h * v, token-major.
+/// l2_eps: the queries' and keys' L2 norm eps (1e-6 in the reference); rms_eps: the epilogue's RMS norm eps;
+/// decay_min: the decay's lower clamp, applied only when negative (absent from the file: no clamp).
+void nc_hh_step(const float* qm, const float* km, const float* vm, const float* alpha, const float* beta,
+                const float* dt, const float* a, const float* gate, const float* o_norm, float* qkv,
+                float* decay, float* share, float* s, float* out, float* gated, int d, int v, int h, int r,
+                int rows, float l2_eps, float rms_eps, float decay_min, void* stream);
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

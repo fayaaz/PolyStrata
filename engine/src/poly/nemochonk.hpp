@@ -4,7 +4,10 @@
 // Lot 2 (2026-12-18): the hyper-connection trunk (hc x3, static weights) and the dense-weight upload.
 //   The HC read/write kernels (nc_hc_read/nc_hc_write in kernels.cu) are implemented and unit-tested on HIP;
 //   load_layer() uploads every dense (non-expert) weight to VRAM; output_rows() runs the head read.
-//   The mixer hooks (Householder r=3, MQA+indexer, latent MoE) still throw the named lot 3-5 error.
+// Lot 3 (2026-12-18): the recurrent Householder mixer (r = 3 sub-steps of the gated delta net op, kernels
+//   nc_hh_step in kernels.cu) wired into layer_head for the recurrent blocks, with the recurrent caches
+//   (recurrent_floats/alloc_caches: the short conv's past and the h * d * d state a block).  The attention
+//   blocks' mixer (MQA + lightning indexer) and the FFN/MoE sublayers still throw the named lot 4-5 errors.
 //
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real
@@ -39,6 +42,7 @@ struct NemochonkGeometry {
     int hc = 0;                 ///< hyper_connection.count: the residual streams (3)
     int r = 3;                  ///< Householder steps: attn_k carries r*n_embd columns, attn_v r*inner
     int conv_dim = 0;           ///< the short conv's channels: n_embd + r*(n_embd + inner)
+    float decay_min = 0.f;      ///< ssm.decay_min: the decay's lower clamp, applied only when negative
     float rope_base = 0.f, rms_eps = 0.f, norm_eps = 0.f;
     int gating = 0;             ///< expert_gating_func: 2 = sigmoid
     bool w_norm = false;        ///< expert_weights_norm
@@ -72,15 +76,16 @@ std::vector<NemochonkTensor> nemochonk_inventory(const NemochonkGeometry& geo);
 /// std::runtime_error naming the first mismatch.
 int check_nemochonk_structure(const std::string& path, const std::vector<std::string>& shards);
 
-/// The engine class for the architecture.  Lot 2: the HC trunk (read/write kernels + wiring) and the dense
-/// upload are in; the mixer hooks (Householder, MQA+indexer, latent MoE) still throw the named lot 3-5 error.
+/// The engine class for the architecture.  Lots 1-3: the structure check, the HC trunk (read/write kernels +
+/// wiring) with the dense upload, and the recurrent Householder mixer with its caches.  The attention blocks'
+/// mixer (MQA + lightning indexer, lot 4) and the FFN/MoE sublayers (lot 5) still throw their named errors.
 class NemoChonk final : public Engine {
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
-    size_t recurrent_floats() const override { return 0; }   // lot 3: recurrent state (Householder)
-    void alloc_caches() override;                            // lot 3/4: recurrent state + KV caches
+    size_t recurrent_floats() const override;   // lot 3: the recurrent blocks' conv past + Householder state
+    void alloc_caches() override;                // lot 3: the recurrent states; the KV caches are lot 4
     size_t card_row_bytes() const override { return 0; }
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override {
         (void) first; (void) n; (void) dst;
@@ -88,7 +93,7 @@ protected:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override {
         (void) src; (void) from; (void) count; (void) first; (void) n;
     }
-    void assign_scratch() override {}                        // lot 3+: kernel scratch
+    void assign_scratch() override;              // lot 3: the Householder mixer's scratch
     int widest() const override { return n_embd_; }
     int streams() const override { return geo_.hc; }
     void layer_head(Layer& L, int il, int n) override;
@@ -117,16 +122,29 @@ private:
         Dev ffn_gate_inp, ffn_latent_down, ffn_latent_up, ffn_routed_norm, ffn_pre_exp_norm;
         Dev ffn_up_shexp, ffn_down_shexp;               ///< the shared expert
         std::vector<float> probs_b;                     ///< exp_probs_b.bias on the host (routing, lot 5)
+        // the recurrent caches, points into state_ assigned by alloc_caches() (lot 3)
+        float* past = nullptr;   ///< the short conv's past inputs, (conv_k - 1) * conv_dim floats
+        float* s = nullptr;      ///< the Householder state, n_group * state * state floats
     };
 
     /// The named error the mixer hooks raise until their lot lands.
     [[noreturn]] void not_implemented(const char* what) const;
+
+    /// The recurrent block's Householder mixer on xn_ (lot 3): the projections, the short conv, the r-step
+    /// recurrence and the output epilogue, leaving the mixer's output in ao_.
+    void run_householder(Block& B, int n);
 
     NemochonkGeometry geo_;
     std::vector<NemochonkTensor> inventory_;   ///< the file's expected tensors, from load_geometry()
     std::vector<Block> blocks_;                ///< one per block, filled by load_layer()
     Dev hc_head_read_;                         ///< the head's stream weights {hc}, uploaded at load_geometry
     int checked_ = 0;                          ///< tensors load_layer() has validated so far
+    // the Householder mixer's scratch, carved from the core's arena by assign_scratch() (lot 3)
+    float *hh_qp_ = nullptr, *hh_kp_ = nullptr, *hh_vp_ = nullptr;   ///< the q/k/v projections
+    float *hh_qm_ = nullptr, *hh_km_ = nullptr, *hh_vm_ = nullptr;   ///< the short conv's outputs
+    float *hh_alpha_ = nullptr, *hh_beta_ = nullptr, *hh_gate_ = nullptr;   ///< the gates' projections
+    float *hh_qkv_ = nullptr, *hh_decay_ = nullptr, *hh_share_ = nullptr;   ///< the op rows and their gates
+    float *hh_out_ = nullptr, *hh_gated_ = nullptr;   ///< the state kernel's output, the epilogue's
 };
 
 }  // namespace strata::poly
