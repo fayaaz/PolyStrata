@@ -342,7 +342,21 @@ private:
     /// Loads the cache chunks of `miss` (block il's experts, in `slot` chunks) from the model file: parallel reads
     /// into pinned staging buffers (the file cache's large requests, not the mapping's page faults), then
     /// asynchronous copies to the card, the next group read while the last one copies.
-    void load_experts(Block& B, const std::vector<int>& miss, const std::vector<int>& slot);
+    void load_experts(Block& B, int bi, const std::vector<int>& miss, const std::vector<int>& slot);
+    // lot 9: the host tier (NC_HOST_CACHE_MIB).  The model does not fit the OS file cache, and a prompt batch
+    // reads nearly the whole model: every batch re-reads the disk (3-4 GiB/s measured) for experts that already
+    // went through the card.  The host tier keeps chunks of pinned RAM between the file and the VRAM cache: a VRAM
+    // miss that the tier holds is copied to the card straight from it (13 GiB/s over PCIe), no read at all.  The
+    // admission is by frequency (a chunk is replaced only by an expert that missed more often), because a plain
+    // LRU thrashes on the cyclic sweep a prompt makes over the blocks.
+    int host_admit(size_t key);                    ///< a host chunk for `key` (fills a free one, or replaces a less-missed one), -1: none
+    uint8_t* xhost_ = nullptr;                     ///< the pinned arena (xhost_chunks_ chunks of xchunk_bytes_)
+    size_t xhost_chunks_ = 0, xhost_used_ = 0;
+    std::vector<int> xhost_map_;                   ///< (moe block index * n_expert + e) -> host chunk, or -1
+    std::vector<size_t> xhost_owner_;              ///< host chunk -> its key
+    std::vector<uint32_t> xhost_freq_;             ///< key -> how many times it missed the VRAM cache
+    std::vector<uint64_t> xhost_stamp_;            ///< host chunk -> xl_call_ of its last use (never replaced within a call)
+    uint64_t xhost_hits_ = 0, xhost_fills_ = 0, xhost_swaps_ = 0;
     /// One miss's bytes (up then down) from the file, or the mapping when the file does not hold them, into dst.
     void read_expert(int worker, const Block& B, int e, uint8_t* dst);
     /// The grouped products of n >= group_rows_ rows: the (token, expert) pairs sorted by expert, each expert's

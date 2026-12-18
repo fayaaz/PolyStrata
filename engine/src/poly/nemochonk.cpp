@@ -344,6 +344,12 @@ void NemoChonk::print_cache_stats() const {
                  (unsigned long long) xmiss_, (unsigned long long) xevict_,
                  (unsigned long long) (xbytes_ >> 20),
                  (xhit_ + xmiss_) ? 100.0 * (double) xhit_ / (double) (xhit_ + xmiss_) : 0.0);
+    if (xhost_chunks_)
+        std::fprintf(stderr,
+                     "nemochonk: expert host tier (lot 9): %zu chunks (%zu in use), %llu VRAM misses served from it, "
+                     "%llu chunks filled from the file, %llu replaced by a more-missed expert\n",
+                     xhost_chunks_, xhost_used_, (unsigned long long) xhost_hits_, (unsigned long long) xhost_fills_,
+                     (unsigned long long) xhost_swaps_);
     if (xprof_)
         std::fprintf(stderr,
                      "nemochonk: NC_PROF routed experts: %llu calls, %llu rows; route+ids %.0f ms, loads (H2D) %.0f ms, "
@@ -1192,12 +1198,44 @@ void NemoChonk::ensure_cache_allocated() {
     }
     // Lot 9: two pinned staging buffers of 24 chunks for load_experts() (about 160 MiB in all)
     if (xloader_) {
+        // NC_STAGE_ITEMS: chunks per staging group (default 24; each of the two buffers is that many chunks)
         xstage_items_ = 24;
+        if (const char* si = std::getenv("NC_STAGE_ITEMS"); si && *si) xstage_items_ = std::clamp(std::atoi(si), 4, 256);
         for (int i = 0; i < 2; ++i) {
             xstage_[i] = (uint8_t*) hmalloc((size_t) xstage_items_ * xchunk_bytes_, "pinned memory");
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "nemochonk: staging event");
             xstage_ev_[i] = ev;
+        }
+        // NC_HOST_CACHE_MIB: the host tier (see load_experts); never more than what leaves 6 GiB of RAM free
+        if (const char* hm = std::getenv("NC_HOST_CACHE_MIB"); hm && *hm && std::atoll(hm) > 0) {
+            size_t want = (size_t) std::atoll(hm) << 20;
+#ifdef _WIN32
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
+                const size_t keep = (size_t) 6 << 30;
+                want = std::min<size_t>(want, ms.ullAvailPhys > keep ? (size_t) ms.ullAvailPhys - keep : 0);
+            }
+#endif
+            const size_t nchunks = want / xchunk_bytes_;
+            if (nchunks > 0) {
+                try {
+                    xhost_ = (uint8_t*) hmalloc(nchunks * xchunk_bytes_, "the expert host cache");
+                    xhost_chunks_ = nchunks;
+                    const size_t keys = xmoe_blocks_.size() * (size_t) geo_.n_expert;
+                    xhost_map_.assign(keys, -1);
+                    xhost_freq_.assign(keys, 0);
+                    xhost_owner_.assign(nchunks, 0);
+                    xhost_stamp_.assign(nchunks, 0);
+                    std::fprintf(stderr, "nemochonk: expert host tier (lot 9): %zu chunks (%zu MiB pinned RAM)\n", nchunks,
+                                 (nchunks * xchunk_bytes_) >> 20);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "nemochonk: expert host tier not allocated (%s): off\n", ex.what());
+                    xhost_ = nullptr;
+                    xhost_chunks_ = 0;
+                }
+            }
         }
     }
     std::fprintf(stderr,
@@ -1313,12 +1351,44 @@ void NemoChonk::read_expert(int worker, const Block& B, int e, uint8_t* dst) {
 // are copied straight from the mapping.  Many (a prompt batch's: up to every expert of the block) go through
 // two pinned staging buffers: a group of misses is read in parallel by the CPU threads, its copies to the card
 // are queued (asynchronous, from pinned memory) and the next group is read into the other buffer meanwhile.
-void NemoChonk::load_experts(Block& B, const std::vector<int>& miss, const std::vector<int>& slot) {
+void NemoChonk::load_experts(Block& B, int bi, const std::vector<int>& miss, const std::vector<int>& slot) {
     const size_t bytes = B.up_stride + B.down_stride;
     xbytes_ += bytes * miss.size();
+    // The host tier's plan for this call: from[i] is a host chunk that already holds miss[i] (copied to the card
+    // straight from it), or fill[i] a host chunk the file's bytes are read into (then copied from it).
+    std::vector<const uint8_t*> from(miss.size(), nullptr);
+    std::vector<uint8_t*> fill(miss.size(), nullptr);
+    if (xhost_) {
+        const size_t ne = (size_t) geo_.n_expert;
+        for (size_t i = 0; i < miss.size(); ++i) {
+            const size_t key = (size_t) bi * ne + (size_t) miss[i];
+            const int h = xhost_map_[key];
+            if (h >= 0) {
+                xhost_stamp_[(size_t) h] = xl_call_;
+                from[i] = xhost_ + (size_t) h * xchunk_bytes_;
+                ++xhost_hits_;
+            } else {
+                ++xhost_freq_[key];
+                const int a = host_admit(key);
+                if (a >= 0) fill[i] = xhost_ + (size_t) a * xchunk_bytes_;
+            }
+        }
+    }
+#ifdef _WIN32
+    if (xfile_.empty()) xfile_.assign((size_t) 64 * std::max<size_t>(1, gg_->paths().size()), nullptr);
+#endif
     if (miss.size() < 4 || !xstage_[0]) {
         for (size_t i = 0; i < miss.size(); ++i) {
             XSlot& S = xslots_[(size_t) slot[i]];
+            if (!from[i] && fill[i]) {
+                read_expert(0, B, miss[i], fill[i]);
+                from[i] = fill[i];
+            }
+            if (from[i]) {
+                ck(cudaMemcpyAsync(S.ptr, from[i], bytes, cudaMemcpyHostToDevice, cs(st_)),
+                   "nemochonk: copy an expert from the host tier");
+                continue;
+            }
             ck(cudaMemcpyAsync(S.ptr, B.exp_up + (size_t) miss[i] * B.up_stride, B.up_stride, cudaMemcpyHostToDevice,
                                cs(st_)), "nemochonk: load an expert's up bytes");
             ck(cudaMemcpyAsync(S.ptr + B.up_stride, B.exp_down + (size_t) miss[i] * B.down_stride, B.down_stride,
@@ -1326,10 +1396,12 @@ void NemoChonk::load_experts(Block& B, const std::vector<int>& miss, const std::
         }
         return;
     }
-    const int nt = std::max(1, std::min(threads() > 0 ? threads() : 1, 8));
-#ifdef _WIN32
-    if (xfile_.empty()) xfile_.assign((size_t) 8 * std::max<size_t>(1, gg_->paths().size()), nullptr);
-#endif
+    // NC_READ_THREADS: readers per group (default 8, at most the CPU threads of --threads)
+    static const int read_cap = [] {
+        const char* v = std::getenv("NC_READ_THREADS");
+        return v && *v ? std::clamp(std::atoi(v), 1, 64) : 8;
+    }();
+    const int nt = std::max(1, std::min(threads() > 0 ? threads() : 1, read_cap));
     int buf = 0;
     for (size_t g0 = 0; g0 < miss.size(); g0 += (size_t) xstage_items_) {
         const int m = (int) std::min<size_t>((size_t) xstage_items_, miss.size() - g0);
@@ -1337,16 +1409,47 @@ void NemoChonk::load_experts(Block& B, const std::vector<int>& miss, const std::
         uint8_t* stage = xstage_[buf];
         const int w = std::min(nt, m);
         on_threads(w, [&](int t) {
-            for (int i = t; i < m; i += w)
-                read_expert(t, B, miss[g0 + (size_t) i], stage + (size_t) i * xchunk_bytes_);
+            for (int i = t; i < m; i += w) {
+                const size_t j = g0 + (size_t) i;
+                if (from[j]) continue;   // the host tier holds it: nothing to read
+                read_expert(t, B, miss[j], fill[j] ? fill[j] : stage + (size_t) i * xchunk_bytes_);
+            }
         });
-        for (int i = 0; i < m; ++i)
-            ck(cudaMemcpyAsync(xslots_[(size_t) slot[g0 + (size_t) i]].ptr, stage + (size_t) i * xchunk_bytes_, bytes,
-                               cudaMemcpyHostToDevice, cs(st_)), "nemochonk: copy an expert to the card");
+        for (int i = 0; i < m; ++i) {
+            const size_t j = g0 + (size_t) i;
+            const uint8_t* src = from[j] ? from[j] : fill[j] ? fill[j] : stage + (size_t) i * xchunk_bytes_;
+            ck(cudaMemcpyAsync(xslots_[(size_t) slot[j]].ptr, src, bytes, cudaMemcpyHostToDevice, cs(st_)),
+               "nemochonk: copy an expert to the card");
+        }
         ck(cudaEventRecord((cudaEvent_t) xstage_ev_[buf], cs(st_)), "nemochonk: staging event");
         xstage_busy_[buf] = true;
         buf ^= 1;
     }
+}
+
+// A host chunk for expert `key` (block index * n_expert + e): a free one, else the least-missed resident chunk not
+// used by this call, replaced only if `key` has missed more often.  -1: none (the bytes go through staging only).
+int NemoChonk::host_admit(size_t key) {
+    int s = -1;
+    if (xhost_used_ < xhost_chunks_) {
+        s = (int) xhost_used_++;
+    } else {
+        uint32_t best = UINT32_MAX;
+        for (size_t c = 0; c < xhost_chunks_; ++c) {
+            if (xhost_stamp_[c] == xl_call_) continue;
+            const uint32_t f = xhost_freq_[xhost_owner_[c]];
+            if (f < best) { best = f; s = (int) c; }
+        }
+        // hysteresis: a sweep makes every expert miss about as often, and a plain "more than" would swap them in turn
+        if (s < 0 || xhost_freq_[key] <= best + best / 2 + 2) return -1;
+        xhost_map_[xhost_owner_[(size_t) s]] = -1;
+        ++xhost_swaps_;
+    }
+    xhost_owner_[(size_t) s] = key;
+    xhost_map_[key] = s;
+    xhost_stamp_[(size_t) s] = xl_call_;
+    ++xhost_fills_;
+    return s;
 }
 
 // The routed experts of n >= group_rows_ rows, sorted by expert (lot 9, the sub-batching of Basalt #3131 with a
@@ -1510,7 +1613,7 @@ void NemoChonk::gpu_routed_experts(Block& B, int il, int n) {
             slot.push_back(victim);
         }
         // 2. Load the misses, 3. publish the tables that changed (one copy a block, not one an expert).
-        if (!miss.empty()) load_experts(B, miss, slot);
+        if (!miss.empty()) load_experts(B, bi, miss, slot);
         for (size_t b = 0; b < dirty.size(); ++b)
             if (dirty[b]) {
                 Block& DB = blocks_[(size_t) xmoe_blocks_[b]];
