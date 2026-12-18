@@ -16,7 +16,8 @@
 //   5a: the dense FFN (up -> squared-ReLU clamp 16 -> down, kernel nc_relu_sq_clamp) and the latent MoE's
 //   router (route_rows's gate 1: sigmoid, the pick on the probabilities + exp_probs_b.bias, the unbiased
 //   probabilities normalized and scaled by expert_weights_scale), latent projections and shared expert.
-//   5b: the routed experts on the CPU from the mapped file (dequant_row + float dots).
+//   5b: the routed experts on the CPU from the mapped file (dequant_row + double dots, parallel over
+//   the unique experts; the GPU grouped kernels and the expert cache are lot 5c).
 //
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real

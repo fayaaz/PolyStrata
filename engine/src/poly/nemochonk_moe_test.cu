@@ -10,6 +10,11 @@
 // usage: poly_nemochonk_moe_test   (exit 0: all agree; exit 77: no HIP device, skip)
 #include "strata/poly/kernels.hpp"
 
+#ifdef NC_MOE_HAVE_QUANT
+#include "strata/quant/dequant.hpp"
+#include <cuda_fp16.h>
+#endif
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -173,6 +178,136 @@ int test_route(std::mt19937& rng, int n_expert, int n_used, int rows, bool norm,
     return ok ? 0 : 1;
 }
 
+#ifdef NC_MOE_HAVE_QUANT
+// ---- the CPU routed experts' math pattern (lot 5b) ----
+// NemoChonk::cpu_routed_experts reads each selected expert's up rows ([latent] values a row, ff_exp rows an
+// expert) and down rows ([ff_exp] values a row, latent rows an expert) from the mapped file with
+// strata::quant::dequant_row, dots them with the rows' latents / activations in double, applies the squared
+// ReLU (tanh soft-clamp 16) between, and accumulates the experts weighted.  This test runs the same pattern
+// on synthetic Q8_0 experts (hand-encoded) with the same stride math, against a double oracle over the
+// manually dequanted values.  (The method itself is exercised end-to-end by the partial run on the real
+// GGUF's IQ2_S/IQ3_S experts; the quant layer's own self-check covers the IQ dequantizers.)
+
+void q8_0_encode_row(const float* x, int n, uint8_t* out) {
+    // n a multiple of 32; per block of 32: an fp16 scale then 32 int8 quants (ggml's block_q8_0, 34 bytes).
+    for (int b = 0; b < n / 32; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(xb[i]));
+        const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const __half h = __float2half(scale);
+        std::memcpy(out + b * 34, &h, 2);
+        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            int q = (int) std::lround(xb[i] * inv);
+            q = std::max(-127, std::min(127, q));
+            out[b * 34 + 2 + i] = (uint8_t) (int8_t) q;
+        }
+    }
+}
+
+int test_cpu_expert_chain(std::mt19937& rng, int d, int f, int n_experts, int rows, int k, const char* tag) {
+    namespace Q = strata::quant;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const size_t up_row = Q::row_bytes((int) Q::Type::Q8_0, d);
+    const size_t dn_row = Q::row_bytes((int) Q::Type::Q8_0, f);
+    if (up_row != (size_t) (d / 32) * 34 || dn_row != (size_t) (f / 32) * 34) {
+        std::fprintf(stderr, "  %s: row_bytes(Q8_0) unexpected (%zu, %zu) FAIL\n", tag, up_row, dn_row);
+        return 1;
+    }
+    // the rows' latents, the router's ids and weights
+    std::vector<float> lat((size_t) rows * d), w((size_t) rows * k);
+    std::vector<int> ids((size_t) rows * k);
+    for (float& v : lat) v = nd(rng);
+    for (int t = 0; t < rows; ++t)
+        for (int j = 0; j < k; ++j) {
+            ids[(size_t) t * k + j] = (int) (rng() % (uint32_t) n_experts);
+            w[(size_t) t * k + j] = 0.05f + 0.1f * (float) (rng() % 100u) / 100.0f;
+        }
+    // the experts' float matrices, then their Q8_0 encodings with the method's strides
+    std::vector<float> up_f((size_t) n_experts * f * d), dn_f((size_t) n_experts * d * f);
+    for (float& v : up_f) v = nd(rng) * 0.05f;
+    for (float& v : dn_f) v = nd(rng) * 0.05f;
+    const size_t up_stride = (size_t) f * up_row, dn_stride = (size_t) d * dn_row;
+    std::vector<uint8_t> up_q((size_t) n_experts * up_stride), dn_q((size_t) n_experts * dn_stride);
+    for (int e = 0; e < n_experts; ++e) {
+        for (int r = 0; r < f; ++r)
+            q8_0_encode_row(up_f.data() + ((size_t) e * f + r) * d, d, up_q.data() + (size_t) e * up_stride + (size_t) r * up_row);
+        for (int r = 0; r < d; ++r)
+            q8_0_encode_row(dn_f.data() + ((size_t) e * d + r) * f, f, dn_q.data() + (size_t) e * dn_stride + (size_t) r * dn_row);
+    }
+    const auto act = [](float x) {
+        const float v = 16.0f * std::tanh(x / 16.0f);
+        const float r = v > 0.0f ? v : 0.0f;
+        return r * r;
+    };
+    // the method's pattern: dequant_row + double dots, per (row, slot)
+    std::vector<float> got((size_t) rows * d, 0.0f), rowbuf((size_t) std::max(d, f)), actbuf((size_t) f);
+    for (int t = 0; t < rows; ++t)
+        for (int j = 0; j < k; ++j) {
+            const int e = ids[(size_t) t * k + j];
+            const float wt = w[(size_t) t * k + j];
+            const uint8_t* up_e = up_q.data() + (size_t) e * up_stride;
+            const uint8_t* dn_e = dn_q.data() + (size_t) e * dn_stride;
+            for (int r = 0; r < f; ++r) {
+                Q::dequant_row(Q::Type::Q8_0, up_e + (size_t) r * up_row, rowbuf.data(), d);
+                double s = 0.0;
+                for (int c = 0; c < d; ++c) s += (double) rowbuf[(size_t) c] * (double) lat[(size_t) t * d + c];
+                actbuf[(size_t) r] = act((float) s);
+            }
+            for (int r = 0; r < d; ++r) {
+                Q::dequant_row(Q::Type::Q8_0, dn_e + (size_t) r * dn_row, rowbuf.data(), f);
+                double s = 0.0;
+                for (int c = 0; c < f; ++c) s += (double) rowbuf[(size_t) c] * (double) actbuf[(size_t) c];
+                got[(size_t) t * d + r] += wt * (float) s;
+            }
+        }
+    // the oracle: the same chain over the manually dequanted values (double scale * q), in double
+    std::vector<double> ref((size_t) rows * d, 0.0);
+    for (int t = 0; t < rows; ++t)
+        for (int j = 0; j < k; ++j) {
+            const int e = ids[(size_t) t * k + j];
+            const double wt = (double) w[(size_t) t * k + j];
+            std::vector<double> a((size_t) f);
+            for (int r = 0; r < f; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < d; ++c) {
+                    const size_t off = ((size_t) e * f + r) * d + c;
+                    const int b = (int) (c / 32), i = c % 32;
+                    __half h;
+                    std::memcpy(&h, up_q.data() + (size_t) e * up_stride + (size_t) r * up_row + b * 34, 2);
+                    const double scale = (double) __half2float(h);
+                    const double q = (double) (int8_t) up_q[(size_t) e * up_stride + (size_t) r * up_row + b * 34 + 2 + i];
+                    s += scale * q * (double) lat[(size_t) t * d + c];
+                    (void) off;
+                }
+                const double v = 16.0 * std::tanh(s / 16.0);
+                a[(size_t) r] = v > 0.0 ? v * v : 0.0;
+            }
+            for (int r = 0; r < d; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < f; ++c) {
+                    const int b = (int) (c / 32), i = c % 32;
+                    __half h;
+                    std::memcpy(&h, dn_q.data() + (size_t) e * dn_stride + (size_t) r * dn_row + b * 34, 2);
+                    const double scale = (double) __half2float(h);
+                    const double q = (double) (int8_t) dn_q[(size_t) e * dn_stride + (size_t) r * dn_row + b * 34 + 2 + i];
+                    s += scale * q * a[(size_t) c];
+                }
+                ref[(size_t) t * d + r] += wt * s;
+            }
+        }
+    double most = 0.0, largest = 1.0;
+    for (double v : ref) largest = std::max(largest, std::fabs(v));
+    for (size_t i = 0; i < got.size(); ++i) most = std::max(most, std::fabs((double) got[i] - ref[i]));
+    const double err = most / largest;
+    const bool ok = err < 1e-5;
+    std::fprintf(stderr, "  %-28s d=%3d f=%4d experts=%2d rows=%d k=%d: err %.3e %s\n", tag, d, f, n_experts,
+                 rows, k, err, ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif  // NC_MOE_HAVE_QUANT
+
 }  // namespace
 
 int main() {
@@ -209,6 +344,14 @@ int main() {
     fails += test_route(rng, 64, 6, 3, true, 3.16f, true, "small 64 top-6 ties");
     fails += test_route(rng, 33, 5, 2, true, 1.0f, false, "tiny 33 top-5");
     fails += test_route(rng, 8, 8, 2, true, 3.16f, false, "n_used == n_expert");
+
+#ifdef NC_MOE_HAVE_QUANT
+    // ---- the CPU routed experts' math pattern (lot 5b), synthetic Q8_0 experts ----
+    std::fprintf(stderr, "cpu routed experts' math pattern (dequant_row + dots + squared ReLU + weighted sum):\n");
+    fails += test_cpu_expert_chain(rng, 64, 128, 4, 3, 2, "small d64 f128");
+    fails += test_cpu_expert_chain(rng, 768, 256, 8, 2, 3, "real latent d768");
+    fails += test_cpu_expert_chain(rng, 32, 64, 2, 5, 2, "tiny d32 f64");
+#endif
 
     if (fails) {
         std::fprintf(stderr, "poly_nemochonk_moe_test: %d FAILURES\n", fails);

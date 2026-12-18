@@ -26,8 +26,10 @@
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/quant/dequant.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -277,7 +279,7 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     const MetaValue* arch = g.get("general.architecture");
     if (!arch || arch->s != "nemochonk")
         throw std::runtime_error(path + " is a '" + (arch ? arch->s : "?") +
-                                 "' model: --check-structure knows nemochonk only (lots 1-5a)");
+                                 "' model: --check-structure knows nemochonk only (lots 1-5b)");
     const NemochonkGeometry geo = parse_nemochonk_geometry(g);
     const std::vector<NemochonkTensor> inventory = nemochonk_inventory(geo);
     std::fprintf(stderr,
@@ -306,14 +308,15 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     return ok;
 }
 
-// ---- the engine class (lots 1-5a: structure, HC trunk + dense upload, Householder + MQA/indexer mixers, FFN/MoE sublayers; routed experts lot 5b) ----
+// ---- the engine class (lots 1-5b: structure, HC trunk + dense upload, Householder + MQA/indexer mixers, FFN/MoE sublayers with CPU routed experts; GPU grouped kernels lot 5c) ----
 
 void NemoChonk::not_implemented(const char* what) const {
     throw std::runtime_error(std::string("nemochonk: ") + what +
-                             " is not implemented yet: lots 1-5a (2026-12-18) validate the structure, run the "
+                             " is not implemented yet: lots 1-5b (2026-12-18) validate the structure, run the "
                              "HC trunk, the recurrent Householder mixer, the attention mixer (MQA + "
-                             "lightning indexer), the dense FFN sublayers and the latent MoE's router, "
-                             "latent projections and shared expert; the routed experts are lot 5b. Use "
+                             "lightning indexer), the dense FFN sublayers and the whole latent MoE "
+                             "(router, latent projections, shared expert, routed experts on the CPU); the "
+                             "GPU grouped expert kernels and the expert cache are lot 5c. Use "
                              "--check-structure to validate the file without a GPU.");
 }
 
@@ -437,7 +440,30 @@ void NemoChonk::load_layer(int il) {
             std::memcpy(B.probs_b.data(), home(*b).data(*b), (size_t) geo_.n_expert * sizeof(float));
             B.probs_b_dev = upload(b, blk(il, "exp_probs_b.bias"), geo_.n_expert, 1, kF32);
         }
-        // ffn_up_exps / ffn_down_exps (the routed experts) intentionally NOT uploaded: lot 5.
+        // ffn_up_exps / ffn_down_exps (the routed experts) stay in the mapped file: lot 5b reads them on
+        // the CPU.  Capture their places, types and per-expert strides, validated against the row geometry
+        // the CPU readers use (up [latent, ff_exp, n_expert]: ff_exp rows of latent values an expert; down
+        // [ff_exp, latent, n_expert]: latent rows of ff_exp values).
+        {
+            const int64_t ffe = geo_.ff_exp[(size_t) il];
+            const auto capture = [&](const char* name, int64_t row_len, int64_t rows, const uint8_t*& ptr,
+                                     uint32_t& type, size_t& stride) {
+                const TensorInfo* t = tensor(il, name);
+                if (!t) throw std::runtime_error("nemochonk: blk." + std::to_string(il) + "." + name + " is missing");
+                const size_t row = strata::quant::row_bytes((int) t->type, row_len);
+                if (row == 0 || !strata::quant::can_dequant((strata::quant::Type) t->type))
+                    throw std::runtime_error("nemochonk: blk." + std::to_string(il) + "." + name +
+                                             "'s type is not readable on the CPU");
+                ptr = home(*t).data(*t);
+                type = (uint32_t) t->type;
+                stride = (size_t) rows * row;
+                if (home(*t).payload(*t) < stride * (size_t) geo_.n_expert)
+                    throw std::runtime_error("nemochonk: blk." + std::to_string(il) + "." + name +
+                                             " is smaller than its experts' rows");
+            };
+            capture("ffn_up_exps.weight", geo_.latent, ffe, B.exp_up, B.up_type, B.up_stride);
+            capture("ffn_down_exps.weight", ffe, geo_.latent, B.exp_down, B.down_type, B.down_stride);
+        }
     }
     if (draft) {
         // the MTP draft block's own weights (lot 7); validated above, uploaded when the draft runs
@@ -492,6 +518,12 @@ void NemoChonk::alloc_caches() {
     // The router's selection (lot 5a): rows_ * n_used ids and weights, persistent across passes.
     if (!r_ids_) r_ids_ = (int32_t*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(int32_t), "scratch");
     if (!r_w_) r_w_ = (float*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(float), "scratch");
+    // The CPU experts' pinned bounce buffers (lot 5b): the latent rows and the router's selection down,
+    // the routed experts' output up.
+    if (!h_lat_) h_lat_ = (float*) hmalloc((size_t) rows_ * geo_.latent * sizeof(float), "pinned memory");
+    if (!h_routed_) h_routed_ = (float*) hmalloc((size_t) rows_ * geo_.latent * sizeof(float), "pinned memory");
+    if (!h_ids_) h_ids_ = (int32_t*) hmalloc((size_t) rows_ * geo_.n_used * sizeof(int32_t), "pinned memory");
+    if (!h_w_) h_w_ = (float*) hmalloc((size_t) rows_ * geo_.n_used * sizeof(float), "pinned memory");
 }
 
 // The mixers' scratch, carved from the core's arena (sized from this walk): the Householder mixer's
@@ -696,10 +728,107 @@ void NemoChonk::run_moe(Block& B, int il, int n) {
     axpy(ff_shared_, 1.0f, ao_, (int)((int64_t) n * n_embd_), true, st_);
 }
 
-// The routed experts (lot 5b): on the CPU from the mapped file.  Lot 5a leaves the named error here.
+// The routed experts (lot 5b): on the CPU from the mapped file.  The latent rows and the router's
+// selection come down to pinned host memory; each selected expert's up rows are dequanted (strata::quant's
+// dequant_row, ggml's arithmetic) and dotted with the rows that picked it — an expert several rows use is
+// read once for all of them — activated (the squared ReLU, tanh soft-clamp at 16), dotted through the
+// down rows and accumulated weighted into the rows' outputs; the result goes back up to ff_routed_.
+// Reference correctness path: scalar dequant and double-precision dots, parallel over the unique experts
+// (on_threads).  The GPU grouped kernels and the expert cache are lot 5c.
 void NemoChonk::cpu_routed_experts(Block& B, int il, int n) {
-    (void) B; (void) il; (void) n;
-    not_implemented("routed experts (CPU from the mapped file, lot 5b)");
+    const int d = geo_.latent, f = geo_.ff_exp[(size_t) il], k = geo_.n_used, ne = geo_.n_expert;
+    // Down to pinned host memory: the latent rows, the router's ids and weights.
+    ck(cudaMemcpyAsync(h_lat_, ff_lat_, (size_t) n * d * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk: latent to host");
+    ck(cudaMemcpyAsync(h_ids_, r_ids_, (size_t) n * k * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk: router ids to host");
+    ck(cudaMemcpyAsync(h_w_, r_w_, (size_t) n * k * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk: router weights to host");
+    ck(cudaStreamSynchronize(cs(st_)), "nemochonk: latent to host");
+
+    std::memset(h_routed_, 0, (size_t) n * d * sizeof(float));
+
+    // Group the (row, weight) pairs by expert: an expert several rows use is read once for all of them.
+    std::vector<std::vector<std::pair<int, float>>> by_expert((size_t) ne);
+    std::vector<int> uniq;
+    for (int t = 0; t < n; ++t)
+        for (int j = 0; j < k; ++j) {
+            const int e = h_ids_[(size_t) t * k + j];
+            const float w = h_w_[(size_t) t * k + j];
+            if (e < 0 || e >= ne || w == 0.0f) continue;
+            if (by_expert[(size_t) e].empty()) uniq.push_back(e);
+            by_expert[(size_t) e].emplace_back(t, w);
+        }
+    if (uniq.empty()) return;
+
+    // The activation, the reference's build_relu_clamp + ggml_sqr (LLM_FFN_RELU_SQR, relu_clamp 16).
+    const auto act = [](float x) {
+        const float v = 16.0f * std::tanh(x / 16.0f);
+        const float r = v > 0.0f ? v : 0.0f;
+        return r * r;
+    };
+
+    const size_t up_row = strata::quant::row_bytes((int) B.up_type, d);
+    const size_t dn_row = strata::quant::row_bytes((int) B.down_type, f);
+
+    // Warm the dequant tables on this thread before the workers touch them.
+    {
+        std::vector<float> warm((size_t) std::max(d, f));
+        strata::quant::dequant_row((strata::quant::Type) B.up_type, B.exp_up, warm.data(), d);
+        strata::quant::dequant_row((strata::quant::Type) B.down_type, B.exp_down, warm.data(), f);
+    }
+
+    // Each expert's unweighted output for its rows (combined below, on this thread: no race on h_routed_).
+    std::vector<std::vector<float>> partial(uniq.size());
+    on_threads((int) uniq.size(), [&](int i) {
+        const int e = uniq[(size_t) i];
+        const auto& rows_e = by_expert[(size_t) e];
+        const uint8_t* up_e = B.exp_up + (size_t) e * B.up_stride;
+        const uint8_t* dn_e = B.exp_down + (size_t) e * B.down_stride;
+        std::vector<float> rowbuf((size_t) std::max(d, f));
+        std::vector<float> actbuf((size_t) rows_e.size() * f);
+        std::vector<float>& out = partial[(size_t) i];
+        out.assign((size_t) rows_e.size() * d, 0.0f);
+        // up: row r of the expert's up matrix dotted with each row's latent, activated.
+        for (int r = 0; r < f; ++r) {
+            strata::quant::dequant_row((strata::quant::Type) B.up_type, up_e + (size_t) r * up_row,
+                                       rowbuf.data(), d);
+            for (size_t q = 0; q < rows_e.size(); ++q) {
+                const float* lat = h_lat_ + (size_t) rows_e[q].first * d;
+                double s = 0.0;
+                for (int c = 0; c < d; ++c) s += (double) rowbuf[(size_t) c] * (double) lat[c];
+                actbuf[q * f + r] = act((float) s);
+            }
+        }
+        // down: row j of the expert's down matrix dotted with each row's activation.
+        for (int j = 0; j < d; ++j) {
+            strata::quant::dequant_row((strata::quant::Type) B.down_type, dn_e + (size_t) j * dn_row,
+                                       rowbuf.data(), f);
+            for (size_t q = 0; q < rows_e.size(); ++q) {
+                const float* a = actbuf.data() + q * f;
+                double s = 0.0;
+                for (int c = 0; c < f; ++c) s += (double) rowbuf[(size_t) c] * (double) a[c];
+                out[q * d + j] = (float) s;
+            }
+        }
+    });
+
+    // Combine the experts' outputs, weighted, into the rows (the reference's weighted sum over the
+    // selected experts; the accumulation order is the experts' first-appearance order here).
+    for (size_t i = 0; i < uniq.size(); ++i) {
+        const auto& rows_e = by_expert[(size_t) uniq[i]];
+        const float* out = partial[i].data();
+        for (size_t q = 0; q < rows_e.size(); ++q) {
+            float* acc = h_routed_ + (size_t) rows_e[q].first * d;
+            const float w = rows_e[q].second;
+            for (int j = 0; j < d; ++j) acc[j] += w * out[q * d + j];
+        }
+    }
+
+    // Back up to the card.
+    ck(cudaMemcpyAsync(ff_routed_, h_routed_, (size_t) n * d * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+       "nemochonk: routed to card");
+    ck(cudaStreamSynchronize(cs(st_)), "nemochonk: routed to card");
 }
 
 // The trunk's tail: write the sublayer's output back into the streams.  Never called for this architecture:

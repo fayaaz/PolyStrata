@@ -2816,7 +2816,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
-        if (name == "nemochonk") return std::make_unique<NemoChonk>();   // lots 1-5a: structure + HC trunk + Householder + MQA/indexer + FFN/MoE sublayers; routed experts lot 5b
+        if (name == "nemochonk") return std::make_unique<NemoChonk>();   // lots 1-5b: structure + HC trunk + Householder + MQA/indexer + FFN/MoE sublayers (CPU routed experts); GPU grouped kernels lot 5c
         if (inkling) return std::make_unique<Inkling2>();
 #if defined(STRATA_GPU_SYCL)
         // Qwen4's kernels (qwen4.cu, dflash2_poly.cu) are not on SYCL yet: said here, not at its first kernel
