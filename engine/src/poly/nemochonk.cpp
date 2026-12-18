@@ -1591,7 +1591,11 @@ void NemoChonk::gpu_routed_experts(Block& B, int il, int n) {
                 for (size_t i = 0; i < xchunks_; ++i)
                     if (xslots_[i].last < oldest) { oldest = xslots_[i].last; victim = (int) i; }
                 if (victim < 0 || oldest > floor_tick)
-                    throw std::runtime_error("nemochonk: a call needs more experts than the cache has chunks");
+                    throw std::runtime_error(
+                        "nemochonk: a call needs more experts than the cache has chunks (" + std::to_string(xchunks_) +
+                        "; a call may touch all " + std::to_string(ne) +
+                        " of a block's): lower --prompt-batch (a long --max-context leaves the cache fewer chunks) or "
+                        "raise NC_EXPERT_VRAM_MIB");
                 XSlot& out = xslots_[(size_t) victim];
                 int out_bi = -1;
                 for (size_t i = 0; i < xmoe_blocks_.size(); ++i)
