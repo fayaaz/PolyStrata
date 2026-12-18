@@ -1064,15 +1064,36 @@ void NemoChonk::cpu_routed_experts(Block& B, int il, int n) {
         }
     });
 
-    // Combine the experts' outputs, weighted, into the rows (the reference's weighted sum over the
-    // selected experts; the accumulation order is the experts' first-appearance order here).
-    for (size_t i = 0; i < uniq.size(); ++i) {
-        const auto& rows_e = by_expert[(size_t) uniq[i]];
-        const float* out = partial[i].data();
-        for (size_t q = 0; q < rows_e.size(); ++q) {
-            float* acc = h_routed_ + (size_t) rows_e[q].first * d;
-            const float w = rows_e[q].second;
-            for (int j = 0; j < d; ++j) acc[j] += w * out[q * d + j];
+    // Combine the experts' outputs, weighted, into the rows (the reference's weighted sum over the selected
+    // experts).  Lot 9: each row accumulates its experts in ITS OWN router order (slot j = 0..k-1), the order a
+    // token alone gets.  Lot 5b accumulated in the experts' first-appearance order over the whole call, so a row
+    // of a window (or of a prompt batch) summed in another order than the same token alone, and float addition
+    // is not associative: the last bits differed, and the Q8_1 roundings downstream turned them into logits that
+    // differ by ~1e-2 - enough to flip a near-tie between a window's verification and the no-draft run.
+    {
+        std::vector<int> uidx((size_t) ne, -1);   // expert -> its place in uniq
+        for (size_t i = 0; i < uniq.size(); ++i) uidx[(size_t) uniq[i]] = (int) i;
+        std::vector<int> qof((size_t) n * k, -1);   // (row, slot) -> the row's place in the expert's rows
+        for (int t = 0; t < n; ++t)
+            for (int j = 0; j < k; ++j) {
+                const int e = h_ids_[(size_t) t * k + j];
+                const float w = h_w_[(size_t) t * k + j];
+                if (e < 0 || e >= ne || w == 0.0f) continue;
+                const auto& rows_e = by_expert[(size_t) e];
+                size_t q = 0;
+                while (q < rows_e.size() && rows_e[q].first != t) ++q;   // rows_e is in row order
+                qof[(size_t) t * k + j] = (int) q;
+            }
+        for (int t = 0; t < n; ++t) {
+            float* acc = h_routed_ + (size_t) t * d;
+            for (int j = 0; j < k; ++j) {
+                const int q = qof[(size_t) t * k + j];
+                if (q < 0) continue;
+                const int e = h_ids_[(size_t) t * k + j];
+                const float w = h_w_[(size_t) t * k + j];
+                const float* out = partial[(size_t) uidx[(size_t) e]].data() + (size_t) q * d;
+                for (int c = 0; c < d; ++c) acc[c] += w * out[c];
+            }
         }
     }
 

@@ -13066,7 +13066,15 @@ void Engine::window(const int32_t* tokens, int t) {
     // where the layers keep rows of their own or do not run in order (reads_by_layer()): Inkling 2's looped core
     // ran once a token in halves, and its answers lost words.
     if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
+    {   // lot 9 (diagnosis): STRATA_WINDOW_HALVES=0|1 forces the window's way; STRATA_WINDOW_TRACE=1 logs windows and keeps
+        static const int force = [] { const char* v = std::getenv("STRATA_WINDOW_HALVES"); return v && *v ? std::atoi(v) : -1; }();
+        if (timed && force >= 0) halves_ = force == 1;
+    }
     const Clock::time_point t0 = Clock::now();
+    {
+        static const bool trace = [] { const char* v = std::getenv("STRATA_WINDOW_TRACE"); return v && *v == '1'; }();
+        if (trace) std::fprintf(stderr, "window: pos=%lld t=%d halves=%d timed=%d\n", (long long) pos_, t, (int) halves_, (int) timed);
+    }
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
     snap_at_ = snap_;
@@ -13152,6 +13160,10 @@ void Engine::took_way(int t, double ms) {
 void Engine::keep(int n) {
     full_graph_synced_ = false;
     if (n < 1 || n > win_) throw std::logic_error("keep takes 1 to the window's tokens");
+    {
+        static const bool trace = [] { const char* v = std::getenv("STRATA_WINDOW_TRACE"); return v && *v == '1'; }();
+        if (trace) std::fprintf(stderr, "keep: pos=%lld n=%d of %d\n", (long long) pos_, n, win_);
+    }
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
