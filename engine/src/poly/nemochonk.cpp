@@ -340,8 +340,11 @@ void NemoChonk::load_geometry() {
             e.name != "output_norm.weight")
             check_one(*gg_, e, problems);
     if (problems) throw std::runtime_error("nemochonk: " + std::to_string(problems) + " bad top-level tensor(s)");
-    // the head's hyper-connection read weights {hc}: uploaded here so output_rows() can use them
-    hc_head_read_ = upload(gg_->find("hc_head_read.weight"), "hc_head_read.weight", geo_.hc, 1, kF32);
+    // the head's hyper-connection read weights {hc} are uploaded in load_layer(0), inside the core's
+    // two-pass load where the dense arena exists (uploading here, before it, would leave a null Dev).
+    if (draft_)
+        throw std::runtime_error("nemochonk: this file carries an MTP draft block (nextn=" +
+                                 std::to_string(geo_.nextn) + "); the draft block is lot 7 — run with --no-draft until then");
 }
 
 void NemoChonk::begin_pass() {
@@ -357,6 +360,11 @@ void NemoChonk::load_layer(int il) {
     // The mixer projections are uploaded now so lots 3-5 only add kernels, not loading code.
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
+    // the head's HC read weights {hc}: uploaded here (first block) because load_layer runs inside the
+    // core's two-pass load, where the dense arena exists on the filling pass (lot 5 run discovery: uploaded
+    // in load_geometry, before the arena existed, this stayed a null Dev and output_rows read address 0).
+    if (il == 0)
+        hc_head_read_ = upload(gg_->find("hc_head_read.weight"), "hc_head_read.weight", geo_.hc, 1, kF32);
     const std::string p = "blk." + std::to_string(il) + ".";
     int problems = 0;
     for (const NemochonkTensor& e : inventory_) {
@@ -659,6 +667,7 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
 // because the trunk only calls moe_shared()/layer_tail() for layers with L.moe set, and this architecture
 // keeps L.moe false (see load_layer): a MoE block's router shortcut is read from the streams BEFORE the
 // mixer's write (the reference builds it at the top of its loop), the FFN read after it.
+
 void NemoChonk::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     const bool dense = geo_.has_dense(il), moe = geo_.has_moe(il);
