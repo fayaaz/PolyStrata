@@ -2163,7 +2163,11 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);
         },
-        [](int64_t, int64_t, double, bool) {});
+        [](int64_t done, int64_t total, double ms, bool) {
+            // lot 9: STRATA_PROGRESS=1 prints the prompt's progress (one line per prompt batch): the rate by context stage
+            static const bool on = [] { const char* v = std::getenv("STRATA_PROGRESS"); return v && *v == '1'; }();
+            if (on) std::fprintf(stderr, "progress: %lld/%lld %.1f s\n", (long long) done, (long long) total, ms / 1000.0);
+        });
     std::printf("%s\n", out.c_str());
     const strata::poly::Stats& st = ss.engine.stats();
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
