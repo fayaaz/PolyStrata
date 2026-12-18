@@ -79,6 +79,14 @@ void hc_mean(const float* r, float* y, int n_embd, int rows, void* stream);
 void hc_head(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* y,
              int n_embd, int rows, float norm_eps, float hc_eps, void* stream);
 
+/// NemoChonk's hyper-connection read: y[t][i] = sum_s w[s] * r[t][s][i], the weighted sum of the hc streams
+/// (r is rows * hc * n_embd, stream-major per token; w holds hc floats).  The caller applies rms_norm next.
+void nc_hc_read(const float* r, const float* w, float* y, int n_embd, int rows, void* stream);
+/// NemoChonk's hyper-connection write, in place on r:
+/// r[t][dst][i] = sum_src mix[dst][src] * r[t][src][i] + w[dst] * x[t][i].
+/// mix is hc*hc floats row-major (mix[dst * hc + src]), w hc floats, x the sublayer's output (rows * n_embd).
+void nc_hc_write(const float* mix, const float* w, const float* x, float* r, int n_embd, int rows, void* stream);
+
 /// The three causal convolutions of a KDA layer and their SiLU.  proj: the q projections of every row, then the k,
 /// then the v (3 * rows * d_inner); out has the same layout.  state: 3 * d_inner * (d_conv - 1) past inputs, oldest
 /// first per channel, advanced here by `rows` tokens.  w*: (d_conv, d_inner).

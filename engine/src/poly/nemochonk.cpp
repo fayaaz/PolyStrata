@@ -1,15 +1,18 @@
-// src/poly/nemochonk.cpp - the lot-1 socle of the NemoChonk port: geometry, inventory, structure check, and
-// the engine class shell.  The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master
-// 752103e9 (PRs #35028/#35052); the inventory rules below were cross-checked tensor by tensor against the real
-// GGUF headers (tmp/w7/crosscheck_inventaire.py: 1075/1075 on the official IQ2_M with its built-in MTP block,
-// 1048/1048 on the IQ2_S without one).
+// src/poly/nemochonk.cpp - the NemoChonk port.  Lot 1 (2026-12-18): geometry, inventory, structure check, and
+// the engine class shell.  Lot 2 (2026-12-18): the hyper-connection trunk (hc x3, static weights from the
+// file) and the dense-weight upload.  The reference for the layout is llama.cpp's src/models/nemochonk.cpp at
+// master 752103e9 (PRs #35028/#35052); the inventory rules below were cross-checked tensor by tensor against
+// the real GGUF headers (tmp/w7/crosscheck_inventaire.py: 1075/1075 on the official IQ2_M with its built-in
+// MTP block, 1048/1048 on the IQ2_S without one).
 //
-// Lot 1 implements no kernel.  load_geometry() and load_layer() validate the file's structure; every compute
-// hook throws a named error pointing at lots 2-5; check_nemochonk_structure() is the lot's exit check, read-only
-// and without a GPU.
+// Lot 2 implements the HC read/write kernels (nc_hc_read/nc_hc_write in kernels.cu) and wires them into
+// layer_head/layer_tail/output_rows.  load_layer() uploads every dense (non-expert) weight to VRAM; the
+// routed experts stay in the mapped file (lot 5) and token_embd stays in the file (the core reads it).
+// The mixer hooks (Householder r=3, MQA+indexer, latent MoE) still throw the named lot 3-5 error.
 #include "nemochonk.hpp"
 
 #include "runtime.hpp"
+#include "strata/poly/kernels.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -260,7 +263,7 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     const MetaValue* arch = g.get("general.architecture");
     if (!arch || arch->s != "nemochonk")
         throw std::runtime_error(path + " is a '" + (arch ? arch->s : "?") +
-                                 "' model: --check-structure knows nemochonk only (lot 1)");
+                                 "' model: --check-structure knows nemochonk only (lots 1-2)");
     const NemochonkGeometry geo = parse_nemochonk_geometry(g);
     const std::vector<NemochonkTensor> inventory = nemochonk_inventory(geo);
     std::fprintf(stderr,
@@ -289,12 +292,12 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     return ok;
 }
 
-// ---- the engine class (lot 1: structure only) ----
+// ---- the engine class (lot 2: HC trunk + dense upload; mixers are lots 3-5) ----
 
 void NemoChonk::not_implemented(const char* what) const {
     throw std::runtime_error(std::string("nemochonk: ") + what +
-                             " is not implemented yet: lot 1 (2026-12-18) validates the structure only; the "
-                             "kernels (Householder r=3, latent MoE, indexer, HC x3) are lots 2-5. Use "
+                             " is not implemented yet: lots 1-2 (2026-12-18) validate the structure and run the "
+                             "HC trunk; the mixers (Householder r=3, MQA+indexer, latent MoE) are lots 3-5. Use "
                              "--check-structure to validate the file without a GPU.");
 }
 
@@ -318,13 +321,22 @@ void NemoChonk::load_geometry() {
             e.name != "output_norm.weight")
             check_one(*gg_, e, problems);
     if (problems) throw std::runtime_error("nemochonk: " + std::to_string(problems) + " bad top-level tensor(s)");
+    // the head's hyper-connection read weights {hc}: uploaded here so output_rows() can use them
+    hc_head_read_ = upload(gg_->find("hc_head_read.weight"), "hc_head_read.weight", geo_.hc, 1, kF32);
 }
 
-void NemoChonk::begin_pass() { checked_ = 0; }
+void NemoChonk::begin_pass() {
+    checked_ = 0;
+    blocks_.assign(layers_.size(), Block{});
+    hc_head_read_ = Dev{};
+}
 
 void NemoChonk::load_layer(int il) {
-    // Lot 1: validate the block's tensors against the inventory; the uploads to VRAM come with the kernels
-    // (lots 2-5).  The prefix selects the block's entries (the draft block among them when the core runs it).
+    // Lot 2: validate the block's tensors against the inventory AND upload every dense (non-expert) weight to
+    // VRAM.  The routed experts (ffn_up_exps/ffn_down_exps) stay in the mapped file — their loading is lot 5.
+    // The mixer projections are uploaded now so lots 3-5 only add kernels, not loading code.
+    Layer& L = layers_[(size_t) il];
+    Block& B = blocks_[(size_t) il];
     const std::string p = "blk." + std::to_string(il) + ".";
     int problems = 0;
     for (const NemochonkTensor& e : inventory_) {
@@ -334,15 +346,111 @@ void NemoChonk::load_layer(int il) {
     if (problems)
         throw std::runtime_error("nemochonk: block " + std::to_string(il) + " has " +
                                  std::to_string(problems) + " missing or mis-shaped tensor(s)");
+
+    const bool attn = geo_.is_attn(il), draft = geo_.is_draft(il);
+    const bool dense = geo_.has_dense(il), moe = geo_.has_moe(il);
+    const int64_t e = geo_.n_embd, hc = geo_.hc;
+    auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
+    auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+
+    L.attn_norm = f32("attn_norm.weight", e);
+    if (!draft) {
+        B.hc_attn_read = f32("hc_attn_read.weight", hc);
+        B.hc_attn_write = f32("hc_attn_write.weight", hc);
+        B.hc_attn_mix = f32("hc_attn_mix.weight", hc, hc);
+    }
+    if (attn) {
+        // MQA mixer + the lightning indexer (kernels: lot 4)
+        B.attn_q = mat("attn_q.weight", e, (int64_t) geo_.n_head * geo_.head_dim);
+        B.attn_k = mat("attn_k.weight", e, (int64_t) geo_.kv_heads[(size_t) il] * geo_.head_dim);
+        B.attn_v = mat("attn_v.weight", e, (int64_t) geo_.kv_heads[(size_t) il] * geo_.head_dim);
+        B.attn_output = mat("attn_output.weight", (int64_t) geo_.n_head * geo_.head_dim, e);
+        B.idx_attn_k = mat("indexer.attn_k.weight", e, geo_.idx_dim);
+        B.idx_attn_q_b = mat("indexer.attn_q_b.weight", e, (int64_t) geo_.idx_heads * geo_.idx_dim);
+        B.idx_k_norm = f32("indexer.k_norm.weight", geo_.idx_dim);
+        B.idx_k_norm_b = f32("indexer.k_norm.bias", geo_.idx_dim);
+        B.idx_q_norm = f32("indexer.q_norm.weight", e);
+        B.idx_q_norm_b = f32("indexer.q_norm.bias", e);
+        B.idx_proj = mat("indexer.proj.weight", e, geo_.idx_heads);
+    } else {
+        // recurrent GDP mixer: Householder r steps (kernel: lot 3)
+        B.attn_q = mat("attn_q.weight", e, e);
+        B.attn_k = mat("attn_k.weight", e, (int64_t) geo_.r * e);
+        B.attn_v = mat("attn_v.weight", e, (int64_t) geo_.r * geo_.inner);
+        B.attn_output = mat("attn_output.weight", geo_.inner, e);
+        B.attn_gate = mat("attn_gate.weight", e, geo_.inner);
+        B.ssm_a = f32("ssm_a.weight", geo_.n_group);
+        B.ssm_alpha = mat("ssm_alpha.weight", e, geo_.n_group);
+        B.ssm_beta = mat("ssm_beta.weight", e, (int64_t) geo_.r * geo_.n_group);
+        B.ssm_conv1d = f32("ssm_conv1d.weight", geo_.conv_k, geo_.conv_dim);
+        B.ssm_dt = f32("ssm_dt.bias", geo_.n_group);
+        B.ssm_norm = f32("ssm_norm.weight", geo_.inner);
+    }
+    if (dense || moe) {
+        L.ffn_norm = f32("ffn_norm.weight", e);
+        if (!draft) {
+            B.hc_ffn_read = f32("hc_ffn_read.weight", hc);
+            B.hc_ffn_write = f32("hc_ffn_write.weight", hc);
+            B.hc_ffn_mix = f32("hc_ffn_mix.weight", hc, hc);
+        }
+    }
+    if (dense) {
+        const int64_t ffd = geo_.ff_dense[(size_t) il];
+        B.ffn_up = mat("ffn_up.weight", e, ffd);
+        B.ffn_down = mat("ffn_down.weight", ffd, e);
+    }
+    if (moe) {
+        const int64_t ffe = geo_.ff_exp[(size_t) il];
+        if (!draft) B.hc_moe_read = f32("hc_moe_read.weight", hc);
+        B.ffn_gate_inp = mat("ffn_gate_inp.weight", e, geo_.n_expert);
+        B.ffn_latent_down = mat("ffn_latent_down.weight", e, geo_.latent);
+        B.ffn_latent_up = mat("ffn_latent_up.weight", geo_.latent, e);
+        B.ffn_routed_norm = f32("ffn_routed_norm.weight", geo_.latent);
+        B.ffn_pre_exp_norm = f32("ffn_pre_exp_norm.weight", e);
+        B.ffn_up_shexp = mat("ffn_up_shexp.weight", e, ffe);
+        B.ffn_down_shexp = mat("ffn_down_shexp.weight", ffe, e);
+        // the router bias: host copy for route() (lot 5), as DeepSeek4 does
+        if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) {
+            home(*b).payload(*b);
+            B.probs_b.resize((size_t) geo_.n_expert);
+            std::memcpy(B.probs_b.data(), home(*b).data(*b), (size_t) geo_.n_expert * sizeof(float));
+        }
+        // ffn_up_exps / ffn_down_exps (the routed experts) intentionally NOT uploaded: lot 5.
+    }
+    if (draft) {
+        // the MTP draft block's own weights (lot 7); validated above, uploaded when the draft runs
+    }
 }
 
-void NemoChonk::alloc_caches() { not_implemented("alloc_caches (attention caches, recurrent state)"); }
-void NemoChonk::layer_head(Layer&, int, int) { not_implemented("layer_head"); }
-void NemoChonk::layer_tail(Layer&, int, int) { not_implemented("layer_tail"); }
-void NemoChonk::output_rows(int, int, float*) { not_implemented("output_rows"); }
-void NemoChonk::route(int, const float*, int32_t, int*, float*, float*) const {
-    not_implemented("route (sigmoid + bias + norm + scale)");
+void NemoChonk::alloc_caches() { not_implemented("alloc_caches (recurrent state lot 3, KV caches lot 4)"); }
+
+// The trunk's head for a block: read the hc streams with the block's attn read weights, norm, and hand the
+// mixer its input.  The mixer itself (Householder lot 3, MQA+indexer lot 4) still throws.
+void NemoChonk::layer_head(Layer& L, int il, int n) {
+    Block& B = blocks_[(size_t) il];
+    // HC read: cur_ = sum_s hc_attn_read[s] * r_[t][s][:], then RMSNorm with attn_norm into xn_
+    nc_hc_read(r_, fp(B.hc_attn_read), cur_, n_embd_, n, st_);
+    rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    not_implemented(geo_.is_attn(il) ? "layer_head mixer (MQA + lightning indexer, lot 4)"
+                                     : "layer_head mixer (Householder r=3 GDP, lot 3)");
 }
-void NemoChonk::moe_shared(const Layer&, int, int) { not_implemented("moe_shared"); }
+
+// The trunk's tail: write the sublayer's output back into the streams.  Reached only once the mixer runs
+// (lots 3-4); the HC write kernel itself is implemented and unit-tested in lot 2.
+void NemoChonk::layer_tail(Layer&, int, int) {
+    not_implemented("layer_tail (mixer outputs, lots 3-5)");
+}
+
+// The model's output for `rows` tokens from row `first`: the head read of the streams (hc_head_read weighted
+// sum) then the output norm.  This is the lot-2 head: fully implemented, no mixer needed.
+void NemoChonk::output_rows(int first, int rows, float* h) {
+    nc_hc_read(r_ + (size_t) first * geo_.hc * n_embd_, fp(hc_head_read_), cur_, n_embd_, rows, st_);
+    rms_norm(cur_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
+}
+
+void NemoChonk::route(int, const float*, int32_t, int*, float*, float*) const {
+    not_implemented("route (sigmoid + bias + norm + scale, lot 5)");
+}
+void NemoChonk::moe_shared(const Layer&, int, int) { not_implemented("moe_shared (shared expert ReLU^2, lot 5)"); }
 
 }  // namespace strata::poly

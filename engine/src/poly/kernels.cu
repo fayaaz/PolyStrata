@@ -613,6 +613,46 @@ __global__ void hc_mean_kernel(const float* __restrict__ r, float* __restrict__ 
     y[size_t(blockIdx.y) * n_embd + i] = acc * (1.0f / HC);
 }
 
+// ---- NemoChonk hyper-connections (hc x3, static weights from the file) ----
+//
+// Unlike DeepSeek V4's hc_pre/hc_post (coefficients computed from the streams by fn/scale/base + Sinkhorn),
+// NemoChonk's are plain per-tensor weights: read(w) = sum_s w[s] * stream_s, then the caller applies rms_norm;
+// write(mix, w, update) = mix @ streams + w outer update, in place on the streams.  hc is 3 here (NHC).
+
+constexpr int NHC = 3;   // NemoChonk's hyper_connection.count, checked at load
+
+// y[t][i] = sum_s w[s] * r[t][s][i].  The caller runs rms_norm(y, norm, out) next, as DeepSeek4's layer_head
+// runs rms_norm(cur_, ...) after hc_pre wrote the weighted sum into cur_.
+__global__ void nc_hc_read_kernel(const float* __restrict__ r, const float* __restrict__ w, float* __restrict__ y,
+                                  int n_embd) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    r += size_t(blockIdx.y) * NHC * n_embd;
+    y += size_t(blockIdx.y) * n_embd;
+    float acc = 0.0f;
+    for (int s = 0; s < NHC; ++s) acc += w[s] * r[size_t(s) * n_embd + i];
+    y[i] = acc;
+}
+
+// r[t][dst][i] = sum_src mix[dst][src] * r[t][src][i] + w[dst] * x[t][i], in place on r.
+// A thread reads its (t, i) column of every stream before writing any, so the in-place update is safe.
+__global__ void nc_hc_write_kernel(const float* __restrict__ mix, const float* __restrict__ w,
+                                   const float* __restrict__ x, float* __restrict__ r, int n_embd) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    x += size_t(blockIdx.y) * n_embd;
+    r += size_t(blockIdx.y) * NHC * n_embd;
+    float in[NHC], out[NHC];
+    for (int s = 0; s < NHC; ++s) in[s] = r[size_t(s) * n_embd + i];
+    const float xi = x[i];
+    for (int dst = 0; dst < NHC; ++dst) {
+        float v = w[dst] * xi;
+        for (int src = 0; src < NHC; ++src) v += mix[dst * NHC + src] * in[src];
+        out[dst] = v;
+    }
+    for (int s = 0; s < NHC; ++s) r[size_t(s) * n_embd + i] = out[s];
+}
+
 // d_conv is 4: three past inputs per channel, then the new one.  A thread is a channel and walks the tokens.
 // The state as it is after each of the first n_snap tokens goes to snap, a state `stride` floats after the other.
 __global__ void kda_conv_kernel(const float* __restrict__ proj, float* __restrict__ state,
@@ -3795,6 +3835,19 @@ void hc_head(const float* r, const float* fn, const float* scale, const float* b
     hc_mix(r, fn, mix, HC * n_embd, HC, rows, cs(stream));
     hc_head_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, y, n_embd, norm_eps,
                                                                          hc_eps);
+}
+
+// NemoChonk's hyper-connection read: y[t][i] = sum_s w[s] * r[t][s][i], the weighted sum of the hc streams.
+// The caller applies rms_norm(y, norm, out, ...) next; w holds hc floats (3 for NemoChonk).
+void nc_hc_read(const float* r, const float* w, float* y, int n_embd, int rows, void* stream) {
+    nc_hc_read_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, w, y, n_embd);
+}
+
+// NemoChonk's hyper-connection write, in place on r:
+// r[t][dst][i] = sum_src mix[dst][src] * r[t][src][i] + w[dst] * x[t][i].
+// mix is hc*hc floats row-major (mix[dst * hc + src]), w hc floats, x the sublayer's output (rows * n_embd).
+void nc_hc_write(const float* mix, const float* w, const float* x, float* r, int n_embd, int rows, void* stream) {
+    nc_hc_write_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(mix, w, x, r, n_embd);
 }
 
 void kda_conv(const float* proj, float* state, const float* wq, const float* wk, const float* wv, float* out,

@@ -1,11 +1,10 @@
 // src/poly/nemochonk.hpp - Mistral 5 Nano "NemoChonk" 95B-A7B (GGUF architecture "nemochonk").
 //
-// Lot 1 of the port (2026-12-18): the socle only.  The class is registered in Engine::open() so the engine
-// accepts the file's architecture tag instead of refusing it by name, load_geometry() reads and validates
-// every nemochonk.* metadata key, and load_layer() checks every tensor of every block against the inventory
-// this header declares.  No kernel is implemented here (Householder r=3, latent MoE, indexer, HC x3 are lots
-// 2-5): the compute hooks throw a named error, and the lot's exit check is check_nemochonk_structure(), which
-// validates the whole file read-only, without a GPU and without allocating VRAM.
+// Lot 1 (2026-12-18): the socle — registry entry, geometry validation, structure check (--check-structure).
+// Lot 2 (2026-12-18): the hyper-connection trunk (hc x3, static weights) and the dense-weight upload.
+//   The HC read/write kernels (nc_hc_read/nc_hc_write in kernels.cu) are implemented and unit-tested on HIP;
+//   load_layer() uploads every dense (non-expert) weight to VRAM; output_rows() runs the head read.
+//   The mixer hooks (Householder r=3, MQA+indexer, latent MoE) still throw the named lot 3-5 error.
 //
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real
@@ -73,15 +72,15 @@ std::vector<NemochonkTensor> nemochonk_inventory(const NemochonkGeometry& geo);
 /// std::runtime_error naming the first mismatch.
 int check_nemochonk_structure(const std::string& path, const std::vector<std::string>& shards);
 
-/// The engine class for the architecture.  Lot 1: structure only — load_geometry() and load_layer() validate,
-/// the compute hooks throw a named error pointing at lots 2-5.
+/// The engine class for the architecture.  Lot 2: the HC trunk (read/write kernels + wiring) and the dense
+/// upload are in; the mixer hooks (Householder, MQA+indexer, latent MoE) still throw the named lot 3-5 error.
 class NemoChonk final : public Engine {
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
-    size_t recurrent_floats() const override { return 0; }   // lot 1: no recurrent state yet (lot 3)
-    void alloc_caches() override;                            // lot 1: throws the named not-implemented error
+    size_t recurrent_floats() const override { return 0; }   // lot 3: recurrent state (Householder)
+    void alloc_caches() override;                            // lot 3/4: recurrent state + KV caches
     size_t card_row_bytes() const override { return 0; }
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override {
         (void) first; (void) n; (void) dst;
@@ -89,7 +88,7 @@ protected:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override {
         (void) src; (void) from; (void) count; (void) first; (void) n;
     }
-    void assign_scratch() override {}                        // lot 1: no kernel scratch yet
+    void assign_scratch() override {}                        // lot 3+: kernel scratch
     int widest() const override { return n_embd_; }
     int streams() const override { return geo_.hc; }
     void layer_head(Layer& L, int il, int n) override;
@@ -100,11 +99,33 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override { (void) il; (void) pos; (void) dst; }
 
 private:
-    /// The named error every compute hook raises in lot 1.
+    /// A block's own weights beside the ones every architecture has (Layer): the hyper-connection weights and
+    /// the dense projections.  Lot 2 uploads the HC weights and the norms; the mixer projections (attention,
+    /// SSM, FFN, MoE router/latent/shared) are uploaded here too so lots 3-5 only add kernels, but the routed
+    /// experts stay in the mapped file (lot 5).
+    struct Block {
+        // hyper-connections (static weights, F32 in the file)
+        Dev hc_attn_read, hc_attn_write, hc_attn_mix;   ///< {hc}, {hc}, {hc, hc}
+        Dev hc_ffn_read, hc_ffn_write, hc_ffn_mix;      ///< {hc}, {hc}, {hc, hc} — when the block has an FFN
+        Dev hc_moe_read;                                 ///< {hc} — MoE blocks only, the shortcut read
+        // mixer projections (uploaded in lot 2, used by the lot 3/4 kernels)
+        Dev attn_q, attn_k, attn_v, attn_output, attn_gate;
+        Dev ssm_a, ssm_alpha, ssm_beta, ssm_conv1d, ssm_dt, ssm_norm;
+        Dev idx_attn_k, idx_attn_q_b, idx_k_norm, idx_k_norm_b, idx_q_norm, idx_q_norm_b, idx_proj;
+        // FFN / MoE dense weights (uploaded in lot 2; the routed experts stay in the file, lot 5)
+        Dev ffn_up, ffn_down;                           ///< dense FFN blocks
+        Dev ffn_gate_inp, ffn_latent_down, ffn_latent_up, ffn_routed_norm, ffn_pre_exp_norm;
+        Dev ffn_up_shexp, ffn_down_shexp;               ///< the shared expert
+        std::vector<float> probs_b;                     ///< exp_probs_b.bias on the host (routing, lot 5)
+    };
+
+    /// The named error the mixer hooks raise until their lot lands.
     [[noreturn]] void not_implemented(const char* what) const;
 
     NemochonkGeometry geo_;
     std::vector<NemochonkTensor> inventory_;   ///< the file's expected tensors, from load_geometry()
+    std::vector<Block> blocks_;                ///< one per block, filled by load_layer()
+    Dev hc_head_read_;                         ///< the head's stream weights {hc}, uploaded at load_geometry
     int checked_ = 0;                          ///< tensors load_layer() has validated so far
 };
 
