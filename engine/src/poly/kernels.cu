@@ -5911,6 +5911,221 @@ void nc_hh_step(const float* qm, const float* km, const float* vm, const float* 
     nc_hh_out_kernel<<<rows * h, v, 0, cs(stream)>>>(out, gate, o_norm, gated, d, v, h, r, rms_eps);
 }
 
+// ---- NemoChonk's lightning indexer + MQA attention (lot 4) ----
+//
+// The reference (llama.cpp's src/models/nemochonk.cpp build_indexer_mask and build_mqa, master 752103e9)
+// runs, per attention block: the indexer's key projection (indexer.attn_k) LayerNormed (indexer.k_norm +
+// bias, LLM_NORM = LayerNorm with mean and variance, eps = norm_eps) into a per-position cache; past
+// top_k positions, the indexer's query (indexer.q_norm + bias LayerNormed over n_embd, then
+// indexer.attn_q_b to heads * dim) scores every cached key as sum_h relu(q[h] . k) * w[h] with w from
+// indexer.proj scaled by 1/sqrt(dim * heads); ggml_top_k keeps the top_k highest scores (ties to the lower
+// index); the attention mask lets only those positions through.  The MQA attention itself is standard:
+// q (n_head heads of head_dim), one shared k/v head, scale 1/sqrt(head_dim), softmax over the unmasked
+// positions.
+
+// The indexer's scores: score[t][j] = sum_h max(0, q[t][h] . k[j]) * w[t][h] for j < n_kv.
+// q: rows * heads * dim (token-major, head-major, dim contiguous); w: rows * heads; k: n_kv * dim.
+// One block of heads warps a (token, key) pair: a warp a head's dot product over dim, lane-strided; the
+// block then sums the heads' relu(dot) * w in shared memory.
+__global__ void nc_idx_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
+                                     const float* __restrict__ k, float* __restrict__ score,
+                                     int dim, int heads, int n_kv, float w_scale) {
+    __shared__ float part[32];
+    const int j = blockIdx.x, t = blockIdx.y;
+    const int h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (h >= heads) return;
+    const float* qh = q + ((size_t) t * heads + h) * dim;
+    const float* kj = k + (size_t) j * dim;
+    float acc = 0.0f;
+    for (int i = lane; i < dim; i += WARP) acc += qh[i] * kj[i];
+    acc = warp_sum(acc);
+    if (lane == 0) part[h] = fmaxf(acc, 0.0f) * w[(size_t) t * heads + h] * w_scale;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < heads; ++i) s += part[i];
+        score[(size_t) t * n_kv + j] = s;
+    }
+}
+
+// Top-k selection over one token's n scores: the k highest, the lower index first among equals, written
+// sorted by index ascending, -1 past the count (min(n, k) entries).  One block of 1024 threads a token.
+// The cut (the k-th highest key) comes a byte at a time over idx_key's order-preserving map, as
+// idx_select_kernel does; then the indices above the cut and on it (the lowest first) are collected and
+// sorted ascending by a bitonic sort in shared memory.
+__global__ void __launch_bounds__(1024)
+nc_idx_topk_kernel(const float* __restrict__ score, int n, int k, int32_t* __restrict__ out) {
+    extern __shared__ uint32_t chosen[];   // up to k indices, then sort scratch
+    __shared__ int hist[1024 / WARP][256], part[1024 / WARP], pick[2];
+    const float* s = score + (size_t) blockIdx.x * n;
+    int32_t* o = out + (size_t) blockIdx.x * k;
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    const int cnt = min(n, k);
+    if (cnt == 0) {
+        for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = -1;
+        return;
+    }
+    uint32_t cut = 0, mask = 0;
+    int want = cnt;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int d = lane; d < 256; d += WARP) hist[wid][d] = 0;
+        __syncwarp();
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const uint32_t key = idx_key(s[i]);
+            if ((key & mask) == cut) atomicAdd(&hist[wid][(key >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (threadIdx.x < 256) {
+            int t = 0;
+            for (int w = 0; w < 1024 / WARP; ++w) t += hist[w][threadIdx.x];
+            hist[0][threadIdx.x] = t;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int d = 255, above = 0;
+            for (; d > 0 && above + hist[0][d] < want; --d) above += hist[0][d];
+            pick[0] = d;
+            pick[1] = above;
+        }
+        __syncthreads();
+        cut |= uint32_t(pick[0]) << shift;
+        mask |= 255u << shift;
+        want -= pick[1];
+        __syncthreads();
+    }
+    // Collect: the indices above the cut, and on it the lowest first, in index order within a thread's run.
+    const int per = (n + int(blockDim.x) - 1) / int(blockDim.x);
+    const int lo = threadIdx.x * per, hi = min(lo + per, n);
+    int g = 0, e = 0;
+    for (int i = lo; i < hi; ++i) {
+        const uint32_t key = idx_key(s[i]);
+        g += key > cut;
+        e += key == cut;
+    }
+    int g_all, e_all;
+    const int g0 = block_before(g, part, &g_all);
+    int e0 = block_before(e, part, &e_all);
+    const int need = cnt - g_all;
+    int at = g0 + min(e0, need);
+    for (int i = lo; i < hi; ++i) {
+        const uint32_t key = idx_key(s[i]);
+        if (key > cut || (key == cut && e0++ < need)) chosen[at++] = (uint32_t) i;
+    }
+    __syncthreads();
+    // Bitonic sort of chosen[0..cnt) ascending; pad to a power of two with INT32_MAX.
+    int N = 1;
+    while (N < cnt) N <<= 1;
+    for (int i = cnt + threadIdx.x; i < N; i += blockDim.x) chosen[i] = UINT32_MAX;
+    __syncthreads();
+    for (int size = 2; size <= N; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = threadIdx.x; i < N; i += blockDim.x) {
+                const int ix = i ^ stride;
+                if (ix > i && ix < N) {
+                    const bool up = (i & size) == 0;
+                    const uint32_t a = chosen[i], b = chosen[ix];
+                    if ((a > b) == up) { chosen[i] = b; chosen[ix] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = i < cnt ? (int32_t) chosen[i] : -1;
+}
+
+// The MQA attention of `rows` tokens over a single shared k/v head.  Token t (position pos + t) attends
+// either every position j <= pos + t (sel null: dense, the reference's mask when n_kv <= top_k) or the
+// n_sel positions of its sel row (the indexer's top-k).  out[t][h] = sum_j softmax_j(q[t][h] . k[j] *
+// scale) * v[j], the softmax over the attended positions only.  One block of 256 threads a (token, head)
+// pair; online softmax (flash-style): a running max m and sum l, the output accumulator rescaled by
+// exp(m_old - m_new) at each key.  Warp 0 computes each key's score (dim dot, lane-strided) and shares it
+// through sh_score; every thread owns dim / blockDim.x output dimensions.
+__global__ void nc_mqa_attend_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                      const float* __restrict__ v, const int32_t* __restrict__ sel,
+                                      int n_sel, float* __restrict__ out, int dim, int n_head, int n_kv,
+                                      float scale, int64_t pos) {
+    __shared__ float sh_score;
+    const int t = blockIdx.y, h = blockIdx.x;
+    const float* qt = q + ((size_t) t * n_head + h) * dim;
+    float* o = out + ((size_t) t * n_head + h) * dim;
+    const int64_t p = pos + t;
+    int n_keys;
+    if (sel) {
+        n_keys = n_sel;
+    } else {
+        n_keys = (int) min((int64_t) n_kv, p + 1);
+    }
+    if (n_keys <= 0) {
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) o[d] = 0.0f;
+        return;
+    }
+    const int d0 = threadIdx.x * dim / blockDim.x;
+    const int d1 = (threadIdx.x + 1) * dim / blockDim.x;
+    const int width = d1 - d0;
+    float acc[8];   // dim <= 2048 at 256 threads
+    for (int i = 0; i < width; ++i) acc[i] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    for (int j = 0; j < n_keys; ++j) {
+        // key_idx and valid are block-uniform (they depend on t and j only), so no warp diverges at the
+        // syncthreads below and an invalid key (sel entry -1 or past n_kv) is a no-op for the softmax.
+        const int key_idx = sel ? sel[(size_t) t * n_sel + j] : j;
+        const bool valid = key_idx >= 0 && key_idx < n_kv;
+        // Warp 0: the score, dot(qt, kj) * scale, lane-strided then warp-summed; 0 when the key is invalid.
+        if (threadIdx.x < WARP) {
+            float dot = 0.0f;
+            if (valid) {
+                const float* kj = k + (size_t) key_idx * dim;
+                for (int d = threadIdx.x; d < dim; d += WARP) dot += qt[d] * kj[d];
+                dot = warp_sum(dot) * scale;
+            }
+            if (threadIdx.x == 0) sh_score = dot;
+        }
+        __syncthreads();
+        const float score = sh_score;
+        __syncthreads();   // sh_score free for the next key
+        if (!valid) continue;   // uniform across the block: no sync is skipped
+        // Online softmax update, identical on every thread (same score, same order).
+        const float m_new = fmaxf(m, score);
+        const float alpha = m == -INFINITY ? 0.0f : expf(m - m_new);
+        const float pj = expf(score - m_new);
+        l = l * alpha + pj;
+        m = m_new;
+        const float* vj = v + (size_t) key_idx * dim;
+        for (int i = 0; i < width; ++i) acc[i] = acc[i] * alpha + pj * vj[d0 + i];
+    }
+    const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+    for (int i = 0; i < width; ++i) o[d0 + i] = acc[i] * inv_l;
+}
+
+// Host wrappers.
+
+void nc_idx_score(const float* q, const float* w, const float* k, float* score, int dim, int heads,
+                  int n_kv, int rows, float w_scale, void* stream) {
+    if (dim <= 0 || heads <= 0 || heads > 32 || n_kv <= 0 || rows <= 0)
+        throw std::invalid_argument("nc_idx_score: positive dim, 1-32 heads, n_kv, rows");
+    nc_idx_score_kernel<<<dim3((unsigned) n_kv, (unsigned) rows), heads * WARP, 0, cs(stream)>>>(q, w, k, score,
+                                                                                                  dim, heads, n_kv,
+                                                                                                  w_scale);
+}
+
+void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void* stream) {
+    if (n <= 0 || k <= 0 || k > 2048 || rows <= 0)
+        throw std::invalid_argument("nc_idx_topk: positive n, 1-2048 k, rows");
+    nc_idx_topk_kernel<<<rows, 1024, size_t(k) * sizeof(uint32_t), cs(stream)>>>(score, n, k, out);
+}
+
+void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t* sel, int n_sel,
+                   float* out, int dim, int n_head, int n_kv, float scale, int64_t pos, int rows,
+                   void* stream) {
+    if (dim <= 0 || dim > 2048 || n_head <= 0 || n_kv <= 0 || rows <= 0)
+        throw std::invalid_argument("nc_mqa_attend: 1-2048 dim, positive heads, n_kv, rows");
+    if (sel && (n_sel <= 0 || n_sel > 2048))
+        throw std::invalid_argument("nc_mqa_attend: 1-2048 selected rows");
+    nc_mqa_attend_kernel<<<dim3((unsigned) n_head, (unsigned) rows), 256, 0, cs(stream)>>>(q, k, v, sel, n_sel,
+                                                                                           out, dim, n_head, n_kv,
+                                                                                           scale, pos);
+}
+
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
                       int channels, int rows, void* stream) {
     if (rows <= 0) return;

@@ -635,6 +635,23 @@ void nc_hh_step(const float* qm, const float* km, const float* vm, const float* 
                 const float* dt, const float* a, const float* gate, const float* o_norm, float* qkv,
                 float* decay, float* share, float* s, float* out, float* gated, int d, int v, int h, int r,
                 int rows, float l2_eps, float rms_eps, float decay_min, void* stream);
+/// NemoChonk's lightning indexer scores (lot 4 of its port): score[t][j] = sum_h max(0, q[t][h] . k[j]) *
+/// w[t][h] * w_scale for j < n_kv, the reference's ggml_lightning_indexer (build_indexer_mask; w_scale is
+/// the 1/sqrt(dim * heads) the reference applies to the weights).  q: rows * heads * dim (token-major,
+/// head-major); w: rows * heads; k: n_kv * dim (the indexer's cached keys).  score: rows * n_kv.
+/// heads: 1 to 32.
+void nc_idx_score(const float* q, const float* w, const float* k, float* score, int dim, int heads,
+                  int n_kv, int rows, float w_scale, void* stream);
+/// NemoChonk's top-k selection (lot 4): one token's n scores, the k highest indices, the lower index
+/// first among equals, written sorted by index ascending, -1 past min(n, k).  out: rows * k.  k: 1 to 2048.
+void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void* stream);
+/// NemoChonk's MQA attention (lot 4): out[t][h] = sum_j softmax_j(q[t][h] . k[j] * scale) * v[j] over the
+/// positions token t (at pos + t) attends: every j <= pos + t when sel is null (dense, n_kv <= top_k), or
+/// the n_sel positions of sel's row t (the indexer's top-k; -1 entries are skipped).  One shared k/v head:
+/// k, v are n_kv * dim.  q: rows * n_head * dim; out: rows * n_head * dim.  dim: 1 to 2048.
+void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t* sel, int n_sel,
+                   float* out, int dim, int n_head, int n_kv, float scale, int64_t pos, int rows,
+                   void* stream);
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

@@ -6,8 +6,11 @@
 //   load_layer() uploads every dense (non-expert) weight to VRAM; output_rows() runs the head read.
 // Lot 3 (2026-12-18): the recurrent Householder mixer (r = 3 sub-steps of the gated delta net op, kernels
 //   nc_hh_step in kernels.cu) wired into layer_head for the recurrent blocks, with the recurrent caches
-//   (recurrent_floats/alloc_caches: the short conv's past and the h * d * d state a block).  The attention
-//   blocks' mixer (MQA + lightning indexer) and the FFN/MoE sublayers still throw the named lot 4-5 errors.
+//   (recurrent_floats/alloc_caches: the short conv's past and the h * d * d state a block).
+// Lot 4 (2026-12-18): the attention blocks' mixer — the lightning indexer (top-k 2048 sparse mask, kernels
+//   nc_idx_score/nc_idx_topk) and the MQA attention (nc_mqa_attend, one shared k/v head) — wired into
+//   layer_head, with the KV and indexer-K caches allocated in alloc_caches.  The FFN/MoE sublayers still
+//   throw the named lot 5 errors.
 //
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real
@@ -125,6 +128,10 @@ private:
         // the recurrent caches, points into state_ assigned by alloc_caches() (lot 3)
         float* past = nullptr;   ///< the short conv's past inputs, (conv_k - 1) * conv_dim floats
         float* s = nullptr;      ///< the Householder state, n_group * state * state floats
+        // the attention caches, from kv_alloc()/seq_alloc() in alloc_caches() (lot 4)
+        float* mqa_k = nullptr;  ///< the MQA key cache, head_dim floats a position (one shared head)
+        float* mqa_v = nullptr;  ///< the MQA value cache, head_dim floats a position
+        float* idx_k = nullptr;  ///< the indexer's key cache, idx_dim floats a position
     };
 
     /// The named error the mixer hooks raise until their lot lands.
@@ -133,6 +140,11 @@ private:
     /// The recurrent block's Householder mixer on xn_ (lot 3): the projections, the short conv, the r-step
     /// recurrence and the output epilogue, leaving the mixer's output in ao_.
     void run_householder(Block& B, int n);
+
+    /// The attention block's mixer on xn_ (lot 4): the MQA projections, the indexer's key and query
+    /// projections with their LayerNorms, the top-k selection past idx_topk positions, the MQA attention
+    /// over the dense or sparse mask, and the output projection — leaving the mixer's output in ao_.
+    void run_mqa(Block& B, int il, int n);
 
     NemochonkGeometry geo_;
     std::vector<NemochonkTensor> inventory_;   ///< the file's expected tensors, from load_geometry()
@@ -145,6 +157,16 @@ private:
     float *hh_alpha_ = nullptr, *hh_beta_ = nullptr, *hh_gate_ = nullptr;   ///< the gates' projections
     float *hh_qkv_ = nullptr, *hh_decay_ = nullptr, *hh_share_ = nullptr;   ///< the op rows and their gates
     float *hh_out_ = nullptr, *hh_gated_ = nullptr;   ///< the state kernel's output, the epilogue's
+    // the attention mixer's scratch, carved from the core's arena by assign_scratch() (lot 4)
+    float *mq_q_ = nullptr, *mq_k_ = nullptr, *mq_v_ = nullptr;   ///< the MQA q/k/v projections
+    float *mq_out_ = nullptr;                                       ///< the attention's output (pre-wo)
+    float *iq_k_ = nullptr;                                         ///< the indexer's key projection
+    float *iq_norm_ = nullptr;                                      ///< the indexer's q LayerNorm output
+    float *iq_q_ = nullptr;                                         ///< the indexer's query projection
+    float *iq_w_ = nullptr;                                         ///< the indexer's head weights
+    float *iq_score_ = nullptr;                                     ///< the indexer's scores (rows * n_kv)
+    int32_t *iq_sel_ = nullptr;                                     ///< the top-k indices (rows * idx_topk)
+    int64_t iq_score_rows_ = 0;                                     ///< the score buffer's row capacity
 };
 
 }  // namespace strata::poly

@@ -3,7 +3,12 @@
 // file) and the dense-weight upload.  Lot 3 (2026-12-18): the recurrent Householder mixer — each recurrent
 // block's token runs r = 3 sub-steps of the gated delta net op (nc_hh_step in kernels.cu, which reuses
 // gdn_step's norm and state kernels), wired into layer_head with the recurrent caches (recurrent_floats,
-// alloc_caches, assign_scratch).  The reference for the layout is llama.cpp's src/models/nemochonk.cpp at
+// alloc_caches, assign_scratch).  Lot 4 (2026-12-18): the attention blocks' mixer — the lightning indexer
+// (nc_idx_score/nc_idx_topk: the key projection LayerNormed into a per-position cache, the query and weight
+// projections, the scores sum_h relu(q[h].k) * w[h] * 1/sqrt(dim*heads), the top-k selection) and the MQA
+// attention (nc_mqa_attend: one shared k/v head, scale 1/sqrt(head_dim), dense below top_k positions and
+// sparse on the indexer's selection past it) — wired into layer_head with the KV and indexer-K caches
+// allocated in alloc_caches.  The reference for the layout is llama.cpp's src/models/nemochonk.cpp at
 // master 752103e9 (PRs #35028/#35052); the inventory rules below were cross-checked tensor by tensor against
 // the real GGUF headers (tmp/w7/crosscheck_inventaire.py: 1075/1075 on the official IQ2_M with its built-in
 // MTP block, 1048/1048 on the IQ2_S without one).
@@ -11,9 +16,9 @@
 // Lot 2 implements the HC read/write kernels (nc_hc_read/nc_hc_write in kernels.cu) and wires them into
 // layer_head/layer_tail/output_rows.  load_layer() uploads every dense (non-expert) weight to VRAM; the
 // routed experts stay in the mapped file (lot 5) and token_embd stays in the file (the core reads it).
-// Lot 3 runs the recurrent blocks' mixer (HC read -> attn_norm -> Householder -> HC write); the attention
-// blocks' mixer (MQA + lightning indexer, lot 4) and the FFN/MoE sublayers (lot 5) still throw their named
-// errors, and alloc_caches throws the named lot 4 error at the first attention block.
+// Lot 3 runs the recurrent blocks' mixer (HC read -> attn_norm -> Householder -> HC write).  Lot 4 runs the
+// attention blocks' mixer (HC read -> attn_norm -> MQA + lightning indexer -> HC write); the FFN/MoE
+// sublayers (lot 5) still throw their named errors.
 #include "nemochonk.hpp"
 
 #include "runtime.hpp"
@@ -270,7 +275,7 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     const MetaValue* arch = g.get("general.architecture");
     if (!arch || arch->s != "nemochonk")
         throw std::runtime_error(path + " is a '" + (arch ? arch->s : "?") +
-                                 "' model: --check-structure knows nemochonk only (lots 1-3)");
+                                 "' model: --check-structure knows nemochonk only (lots 1-4)");
     const NemochonkGeometry geo = parse_nemochonk_geometry(g);
     const std::vector<NemochonkTensor> inventory = nemochonk_inventory(geo);
     std::fprintf(stderr,
@@ -299,13 +304,13 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     return ok;
 }
 
-// ---- the engine class (lots 1-3: structure, HC trunk + dense upload, Householder mixer; lots 4-5 named) ----
+// ---- the engine class (lots 1-4: structure, HC trunk + dense upload, Householder + MQA/indexer mixers; lot 5 named) ----
 
 void NemoChonk::not_implemented(const char* what) const {
     throw std::runtime_error(std::string("nemochonk: ") + what +
-                             " is not implemented yet: lots 1-3 (2026-12-18) validate the structure, run the "
-                             "HC trunk and the recurrent Householder mixer; the attention mixer (MQA + "
-                             "lightning indexer) is lot 4 and the FFN/MoE sublayers are lot 5. Use "
+                             " is not implemented yet: lots 1-4 (2026-12-18) validate the structure, run the "
+                             "HC trunk, the recurrent Householder mixer and the attention mixer (MQA + "
+                             "lightning indexer); the FFN/MoE sublayers are lot 5. Use "
                              "--check-structure to validate the file without a GPU.");
 }
 
@@ -337,6 +342,7 @@ void NemoChonk::begin_pass() {
     checked_ = 0;
     blocks_.assign(layers_.size(), Block{});
     hc_head_read_ = Dev{};
+    // iq_sel_ and iq_score_ (dmalloc'd in alloc_caches()) persist across passes, as Glm5Next's sel_ does.
 }
 
 void NemoChonk::load_layer(int il) {
@@ -444,25 +450,40 @@ size_t NemoChonk::recurrent_floats() const {
     return total;
 }
 
-// The recurrent blocks' caches in state_: the short conv's past inputs then the Householder state, a block
-// after another, in the order recurrent_floats() counts them.  The attention blocks' KV caches are lot 4:
-// the named error raises at the first of them (block 3 in the reference file), so no run gets past here yet.
+// The blocks' caches: the recurrent blocks' short-conv past and Householder state in state_ (in the order
+// recurrent_floats() counts them), and the attention blocks' MQA K/V caches and indexer key cache from
+// kv_alloc() (lot 4: one shared k/v head of head_dim floats and one indexer key of idx_dim floats a
+// position, growing with the sequence).  The indexer's selection scratch is allocated here too.
 void NemoChonk::alloc_caches() {
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (il >= geo_.n_layer) not_implemented("alloc_caches (the MTP draft block, lot 7)");
-        if (geo_.is_attn(il)) not_implemented("alloc_caches (the attention blocks' KV caches, lot 4)");
-        B.past = st;
-        st += (size_t) (geo_.conv_k - 1) * geo_.conv_dim;
-        B.s = st;
-        st += (size_t) geo_.n_group * geo_.state * geo_.state;
+        if (geo_.is_attn(il)) {
+            // Lot 4: the MQA K/V caches (one shared head) and the indexer's key cache, a row a position.
+            B.mqa_k = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
+            B.mqa_v = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
+            B.idx_k = (float*) kv_alloc((size_t) geo_.idx_dim * sizeof(float), 1);
+        } else {
+            B.past = st;
+            st += (size_t) (geo_.conv_k - 1) * geo_.conv_dim;
+            B.s = st;
+            st += (size_t) geo_.n_group * geo_.state * geo_.state;
+        }
+    }
+    // The indexer's top-k selection scratch: rows_ * idx_topk indices (lot 4).
+    if (!iq_sel_) iq_sel_ = (int32_t*) dmalloc((size_t) rows_ * geo_.idx_topk * sizeof(int32_t), "scratch");
+    // The indexer's score buffer: rows_ * max_context floats (lot 4), grown if the context exceeds it.
+    if (!iq_score_) {
+        iq_score_rows_ = std::max<int64_t>(opt_.max_context, 8192);
+        iq_score_ = (float*) dmalloc((size_t) rows_ * iq_score_rows_ * sizeof(float), "the indexer scores");
     }
 }
 
-// The Householder mixer's scratch, carved from the core's arena (sized from this walk): the q/k/v projections
-// and the short conv's outputs, the gates' projections, the op rows with their gates, the state kernel's
-// output and the epilogue's.
+// The mixers' scratch, carved from the core's arena (sized from this walk): the Householder mixer's
+// projections, conv outputs, gates, op rows and epilogue (lot 3), and the attention mixer's MQA projections,
+// indexer projections and attention output (lot 4).  The indexer's score buffer (rows * n_kv floats) is
+// allocated separately in run_mqa() as the context grows.
 void NemoChonk::assign_scratch() {
     const size_t n = (size_t) buf_rows_;
     const int d = geo_.state, h = geo_.n_group, r = geo_.r, v = geo_.inner / h;
@@ -481,6 +502,16 @@ void NemoChonk::assign_scratch() {
     hh_share_ = fbuf(n * (size_t) r * h);
     hh_out_ = fbuf(n * (size_t) r * hd);
     hh_gated_ = fbuf(n * hv);
+    // Lot 4: the attention mixer's scratch.
+    const size_t hd_attn = (size_t) geo_.n_head * geo_.head_dim;
+    mq_q_ = fbuf(n * hd_attn);       // the MQA query projection (n_head * head_dim a token)
+    mq_k_ = fbuf(n * geo_.head_dim); // the MQA key projection (one shared head)
+    mq_v_ = fbuf(n * geo_.head_dim); // the MQA value projection
+    mq_out_ = fbuf(n * hd_attn);     // the attention's output, before the output projection
+    iq_k_ = fbuf(n * geo_.idx_dim);  // the indexer's key projection
+    iq_norm_ = fbuf(n * n_embd_);    // the indexer's query LayerNorm output
+    iq_q_ = fbuf(n * (size_t) geo_.idx_heads * geo_.idx_dim);   // the indexer's query projection
+    iq_w_ = fbuf(n * geo_.idx_heads);   // the indexer's head weights
 }
 
 // The recurrent block's mixer on xn_ (the HC read, normed): the projections, the short conv over each
@@ -509,18 +540,76 @@ void NemoChonk::run_householder(Block& B, int n) {
     lin(B.attn_output, hh_gated_, ao_, n, xq_);
 }
 
+// The attention block's mixer on xn_ (the HC read, normed): the MQA projections (q per head, one shared k/v
+// head), stored into the KV caches at [pos, pos + n); the indexer's key projection LayerNormed into its
+// cache; past idx_topk positions, the indexer's query and weight projections, the scores against every
+// cached key and the top-k selection; the MQA attention over the dense mask (n_kv <= top_k) or the selected
+// positions, and the output projection — leaving the mixer's output in ao_.  Single sequence only, as
+// run_householder.
+void NemoChonk::run_mqa(Block& B, int il, int n) {
+    const int64_t pos = pos_;
+    const int n_kv = (int) (pos + n);
+    const int hd = geo_.head_dim, nh = geo_.n_head;
+    const int idim = geo_.idx_dim, iheads = geo_.idx_heads, itopk = geo_.idx_topk;
+
+    // 1. The MQA projections.
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    lin(B.attn_q, xn_, mq_q_, n, xq_);
+    lin(B.attn_k, xn_, mq_k_, n, xq_);
+    lin(B.attn_v, xn_, mq_v_, n, xq_);
+
+    // 2. Store K/V into the caches at [pos, pos + n).
+    ck(cudaMemcpyAsync(B.mqa_k + (size_t) pos * hd, mq_k_, (size_t) n * hd * sizeof(float),
+                       cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store mqa k");
+    ck(cudaMemcpyAsync(B.mqa_v + (size_t) pos * hd, mq_v_, (size_t) n * hd * sizeof(float),
+                       cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store mqa v");
+
+    // 3. The indexer's key: project, LayerNorm (LLM_NORM: mean and variance, eps = norm_eps), store.
+    lin(B.idx_attn_k, xn_, iq_k_, n, xq_);
+    layer_norm(iq_k_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), iq_k_, idim, n, geo_.norm_eps, st_);
+    ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
+                       cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store indexer k");
+
+    // 4. Past top_k positions, the sparse mask: the indexer's query and weights, the scores, the top-k.
+    const int32_t* sel = nullptr;
+    int n_sel = 0;
+    if (n_kv > itopk) {
+        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), iq_norm_, n_embd_, n, geo_.norm_eps, st_);
+        lin(B.idx_attn_q_b, iq_norm_, iq_q_, n, xq_);
+        lin(B.idx_proj, xn_, iq_w_, n, xq_);
+        // The score buffer must hold n * n_kv floats; it was sized for rows_ * max_context in alloc_caches().
+        if ((int64_t) n * n_kv > (int64_t) rows_ * iq_score_rows_)
+            throw std::runtime_error("nemochonk: the context exceeds the indexer score buffer (" +
+                                     std::to_string(iq_score_rows_) + " rows); raise --ctx-size");
+        const float w_scale = 1.0f / std::sqrt((float) idim * (float) iheads);
+        nc_idx_score(iq_q_, iq_w_, B.idx_k, iq_score_, idim, iheads, n_kv, n, w_scale, st_);
+        nc_idx_topk(iq_score_, n_kv, itopk, iq_sel_, n, st_);
+        sel = iq_sel_;
+        n_sel = itopk;
+    }
+
+    // 5. The MQA attention: dense below top_k positions, sparse on the selection past it.
+    const float scale = 1.0f / std::sqrt((float) hd);
+    nc_mqa_attend(mq_q_, B.mqa_k, B.mqa_v, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_);
+
+    // 6. The output projection.
+    lin(B.attn_output, mq_out_, ao_, n, xq_);
+}
+
 // The trunk's head for a block: read the hc streams with the block's attn read weights, norm, and run the
-// mixer.  Lot 3 runs the recurrent blocks' Householder mixer and writes its output back into the streams
-// (before the FFN read would see them, as the reference's build_trunk does); the attention blocks' mixer is
-// lot 4 and the FFN sublayer lot 5, both still named errors.
+// mixer.  Lot 3 runs the recurrent blocks' Householder mixer; lot 4 runs the attention blocks' MQA +
+// lightning-indexer mixer.  Both write their output back into the streams (before the FFN read would see
+// them, as the reference's build_trunk does); the FFN sublayer is lot 5, still a named error.
 void NemoChonk::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     // HC read: cur_ = sum_s hc_attn_read[s] * r_[t][s][:], then RMSNorm with attn_norm into xn_
     nc_hc_read(r_, fp(B.hc_attn_read), cur_, n_embd_, n, st_);
     rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    if (geo_.is_attn(il)) not_implemented("layer_head mixer (MQA + lightning indexer, lot 4)");
     if (rows_of_) not_implemented("layer_head mixer (step()'s multi-sequence rows, lot 6)");
-    run_householder(B, n);
+    if (geo_.is_attn(il))
+        run_mqa(B, il, n);
+    else
+        run_householder(B, n);
     // HC write: the mixer's output back into the streams, in place (nc_hc_write of lot 2)
     nc_hc_write(fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, r_, n_embd_, n, st_);
     if (geo_.has_dense(il) || geo_.has_moe(il))

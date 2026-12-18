@@ -436,6 +436,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(poly_nemochonk_hh_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   add_test(NAME poly_nemochonk_hh_test COMMAND poly_nemochonk_hh_test)
   set_tests_properties(poly_nemochonk_hh_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # NemoChonk's attention mixer (nc_idx_score, nc_idx_topk, nc_mqa_attend: the lightning indexer's scores,
+  # the top-k selection and the MQA attention, dense and sparse) against CPU oracles; needs a card (77
+  # without one).  Lot 4 of the NemoChonk port.
+  add_executable(poly_nemochonk_idx_test src/poly/nemochonk_idx_test.cu src/poly/kernels.cu)
+  target_include_directories(poly_nemochonk_idx_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${_strata_gpu_include_directories})
+  target_link_libraries(poly_nemochonk_idx_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME poly_nemochonk_idx_test COMMAND poly_nemochonk_idx_test)
+  set_tests_properties(poly_nemochonk_idx_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Expert Deferral: doorbell ping-pong deferral, disabled parity, window min_rank and Inkling 2 linear f_conv
   add_executable(poly_defer_test src/poly/defer_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_defer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
