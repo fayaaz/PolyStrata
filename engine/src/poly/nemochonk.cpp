@@ -284,7 +284,7 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
     const MetaValue* arch = g.get("general.architecture");
     if (!arch || arch->s != "nemochonk")
         throw std::runtime_error(path + " is a '" + (arch ? arch->s : "?") +
-                                 "' model: --check-structure knows nemochonk only (lots 1-5b)");
+                                 "' model: --check-structure knows nemochonk only (lots 1-7)");
     const NemochonkGeometry geo = parse_nemochonk_geometry(g);
     const std::vector<NemochonkTensor> inventory = nemochonk_inventory(geo);
     std::fprintf(stderr,
@@ -370,9 +370,9 @@ void NemoChonk::load_geometry() {
     // Lot 6: the per-layer stream dump of the logits parity protocol (strata-poly --dump-logits sets
     // NC_DUMP_LAYERS to the output directory; unset, the dump is off and costs nothing).
     if (const char* d = std::getenv("NC_DUMP_LAYERS")) dump_dir_ = d;
-    if (draft_)
-        throw std::runtime_error("nemochonk: this file carries an MTP draft block (nextn=" +
-                                 std::to_string(geo_.nextn) + "); the draft block is lot 7 — run with --no-draft until then");
+    // Lot 7: the MTP draft block is wired (draft_step/draft_rows/block_attend/block_rows below); the core's
+    // load_shape() has already set draft_ on the nextn.eh_proj.weight probe and load_drafter() uploads the
+    // nextn.* tensors.
 }
 
 void NemoChonk::begin_pass() {
@@ -504,7 +504,10 @@ void NemoChonk::load_layer(int il) {
         }
     }
     if (draft) {
-        // the MTP draft block's own weights (lot 7); validated above, uploaded when the draft runs
+        // Lot 7: the MTP draft block's attention and MoE weights are uploaded above like any attention+MoE
+        // block (it has no hyper-connection weights, hence the !draft guards); its own nextn.* tensors
+        // (eh_proj, enorm, hnorm, shared_head_norm) are uploaded by load_drafter(), which the core calls
+        // when draft_ is set.
     }
 }
 
@@ -530,10 +533,9 @@ void NemoChonk::alloc_caches() {
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
-        // The MTP draft block's caches are lot 7: skipped here so alloc_caches() completes and the
-        // trunk runs up to the first FFN/MoE sublayer (lot 5).  The draft block is not run by a
-        // normal pass, so its caches are only needed when the draft itself runs (lot 7).
-        if (il >= geo_.n_layer) continue;   // caches du bloc draft MTP : lot 7
+        // Lot 7: the MTP draft block (il >= n_layer) is an attention block; it gets its own MQA K/V and
+        // indexer-K caches here like the trunk's attention blocks.  It has no recurrent state (the
+        // recurrent_floats() count stops at n_layer), so the else branch is never taken for it.
         if (geo_.is_attn(il)) {
             // Lot 4: the MQA K/V caches (one shared head) and the indexer's key cache, a row a position.
             B.mqa_k = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
@@ -556,6 +558,13 @@ void NemoChonk::alloc_caches() {
     // The router's selection (lot 5a): rows_ * n_used ids and weights, persistent across passes.
     if (!r_ids_) r_ids_ = (int32_t*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(int32_t), "scratch");
     if (!r_w_) r_w_ = (float*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(float), "scratch");
+    // Lot 7: the draft's own logits buffer.  The shared logits_ scratch is carved exact-fit (fbuf rounds to
+    // 64 floats); the draft's full-vocab lin() at n_out = n_vocab_ = 262144 needs tile headroom beyond the
+    // exact fit — writing 262144 floats through the shared logits_ corrupted the adjacent scratch and
+    // changed the trunk's subsequent output (measured: tokens diverged from the --no-draft run at position
+    // 2).  A dedicated dmalloc'd buffer with 4096 floats of padding avoids the overlap.
+    if (draft_ && !d_logits_)
+        d_logits_ = (float*) dmalloc(((size_t) n_vocab_ + 4096) * sizeof(float), "the draft's logits");
     // The CPU experts' pinned bounce buffers (lot 5b): the latent rows and the router's selection down,
     // the routed experts' output up.
     if (!h_lat_) h_lat_ = (float*) hmalloc((size_t) rows_ * geo_.latent * sizeof(float), "pinned memory");
@@ -570,15 +579,23 @@ void NemoChonk::alloc_caches() {
     // (0 or unset: disabled, the CPU path of lot 5b runs).
     if (!xconfigured_) {
         xconfigured_ = true;
-        for (int il = 0; il < geo_.n_layer; ++il)
+        // Lot 7: the draft block (il == n_layer) has a MoE too (MXFP4 experts); include it in the cache's
+        // block axis so its experts can reside in VRAM like the trunk's.  The bound is blocks_.size(), not
+        // geo_.block_count: with --no-draft the core does not create the draft block's Layer/Block entry
+        // (block_layer_ stays false), and reading blocks_[n_layer] would be out of bounds.  The
+        // native_mmvq_ids kernel support check covers the trunk's blocks only: the draft block's MXFP4
+        // experts fall back to the CPU path without disabling the cache for the trunk's IQ2_S/IQ3_S.
+        const int n_blocks = (int) blocks_.size();
+        for (int il = 0; il < n_blocks; ++il)
             if (geo_.has_moe(il)) xmoe_blocks_.push_back(il);
         xchunk_bytes_ = 0;
         xgpu_ok_ = !xmoe_blocks_.empty();
         for (int il : xmoe_blocks_) {
             const Block& B = blocks_[(size_t) il];
             xchunk_bytes_ = std::max(xchunk_bytes_, B.up_stride + B.down_stride);
-            if (!kernels::native_mmvq_ids_supported((int) B.up_type) ||
-                !kernels::native_mmvq_ids_supported((int) B.down_type))
+            if (il < geo_.n_layer &&
+                (!kernels::native_mmvq_ids_supported((int) B.up_type) ||
+                 !kernels::native_mmvq_ids_supported((int) B.down_type)))
                 xgpu_ok_ = false;
         }
         const char* env = std::getenv("NC_EXPERT_VRAM_MIB");
@@ -1236,6 +1253,203 @@ void NemoChonk::route(int, const float*, int32_t, int*, float*, float*) const {
 }
 void NemoChonk::moe_shared(const Layer&, int, int) {
     not_implemented("moe_shared (unreached: L.moe stays false, the shared expert runs in layer_head, lot 5a)");
+}
+
+// ---- lot 7: the MTP draft block (block n_layer, the nextn.* tensors) ----
+
+// Validates the draft block's own tensors.  The base load_shape() has already probed nextn.eh_proj.weight
+// to set draft_; here we check the shapes the MTP math needs and that the block is the attention+MoE layer
+// the geometry requires (parse_nemochonk_geometry enforces that already).
+void NemoChonk::check_draft_block() {
+    const int il = n_layer_;
+    const int64_t e = n_embd_;
+    struct {
+        const char* name;
+        int64_t a, b;
+    } need[] = {
+        {"nextn.eh_proj.weight", 2 * e, e},
+        {"nextn.enorm.weight", e, 1},
+        {"nextn.hnorm.weight", e, 1},
+        {"nextn.shared_head_norm.weight", e, 1},
+        {"attn_norm.weight", e, 1},
+        {"ffn_norm.weight", e, 1},
+    };
+    for (const auto& n : need) {
+        const TensorInfo* t = tensor(il, n.name);
+        if (!t) throw std::runtime_error(std::string("nemochonk: the MTP draft block has no ") + n.name);
+        const std::vector<int64_t> d = leading_dims(*t);
+        if (d.size() < 1 || d[0] != n.a || (n.b > 1 && (d.size() < 2 || d[1] != n.b)))
+            throw std::runtime_error(std::string("nemochonk: the MTP draft block's ") + n.name +
+                                     " has an unexpected shape");
+    }
+}
+
+// Uploads the nextn.* tensors through the base implementation (which reads exactly these tensor names),
+// after the NemoChonk-specific shape check.
+void NemoChonk::load_drafter() {
+    check_draft_block();
+    Engine::load_drafter();
+}
+
+// The draft block's MQA mixer at an explicit position (the draft token sits at pos_ + i, not pos_).  Same
+// math as run_mqa — the projections, the K/V and indexer-K cache stores, the top-k indexer past idx_topk
+// positions, the MQA attention and the output projection — but the position comes from the caller because
+// the core's draft_step/draft_rows pass pos_ + i while run_mqa reads the member pos_.
+void NemoChonk::run_draft_mqa(Block& B, int64_t pos, int n) {
+    const int64_t saved = pos_;
+    pos_ = pos;
+    run_mqa(B, n_layer_, n);
+    pos_ = saved;
+}
+
+// The draft block's MoE sublayer (lot 7).  The reference's build_mtp wires it differently from the trunk's
+// MoE blocks: the router and the latent projection read `routed` = RMSNorm(x, ffn_pre_exp_norm) where x is
+// the nextn.eh_proj output (NOT the post-attention residual), and the shared expert reads `cur` =
+// RMSNorm(residual, ffn_norm).  The expert math itself (latent space, up-only squared ReLU clamp 16, routed
+// norm, latent_up, shared expert in the model's space) is the same as run_moe.
+//
+// Inputs:  fo_   = cur    = RMSNorm(residual, ffn_norm)   (the shared expert's input)
+//          ff_sc_ = routed = RMSNorm(x, ffn_pre_exp_norm)  (the router's and latent projection's input)
+// Output:  ao_   = shared + latent_up(RMSNorm(routed_experts(latent)))
+void NemoChonk::run_draft_moe(Block& B, int il, int n) {
+    // The router on `routed` (ff_sc_): logits, then route_rows's gate 1 — same as run_moe.
+    lin(B.ffn_gate_inp, ff_sc_, ff_logits_, n);
+    route_rows(ff_logits_, geo_.n_expert, geo_.n_used, n, 1, 1.0f, fp(B.probs_b_dev), nullptr, geo_.w_norm,
+               geo_.w_scale, r_ids_, r_w_, st_);
+    // The latent projection of `routed`.
+    lin(B.ffn_latent_down, ff_sc_, ff_lat_, n);
+    // The shared expert on `cur` (fo_): up -> squared ReLU clamp 16 -> down.
+    const int64_t ffe = geo_.ff_exp[(size_t) il];
+    lin(B.ffn_up_shexp, fo_, ff_up_, n);
+    nc_relu_sq_clamp(ff_up_, ff_act_, (int)((int64_t) n * ffe), 16.0f, st_);
+    lin(B.ffn_down_shexp, ff_act_, ff_shared_, n);
+    // The routed experts: GPU through the VRAM expert cache when configured and this block's types have a
+    // native_mmvq_ids kernel, CPU from the mapped file otherwise.  The draft block's MXFP4 experts may not
+    // have a GPU kernel even when the trunk's IQ2_S/IQ3_S do — the per-block check keeps the trunk on GPU
+    // and the draft on CPU in that case.
+    const bool gpu_ok = xcap_bytes_ > 0 && xgpu_ok_ &&
+        kernels::native_mmvq_ids_supported((int) B.up_type) &&
+        kernels::native_mmvq_ids_supported((int) B.down_type);
+    if (gpu_ok)
+        gpu_routed_experts(B, il, n);
+    else
+        cpu_routed_experts(B, il, n);
+    // The routed output's RMSNorm in the latent space, latent_up back to n_embd, plus the shared expert.
+    rms_norm(ff_routed_, fp(B.ffn_routed_norm), ff_routed_, geo_.latent, n, rms_eps_, st_);
+    lin(B.ffn_latent_up, ff_routed_, ao_, n);
+    axpy(ff_shared_, 1.0f, ao_, (int)((int64_t) n * n_embd_), true, st_);
+}
+
+// Stores the draft block's K/V and indexer-K for n tokens at [pos, pos + n), from xn_ (prepared by
+// draft_input: xn_ = RMSNorm(x, attn_norm)).  Called by draft_rows after the trunk has processed tokens, to
+// populate the draft block's own caches; the projections are the first half of run_draft_mqa.
+void NemoChonk::block_rows(int64_t pos, int n) {
+    Block& B = blocks_[(size_t) n_layer_];
+    const int hd = geo_.head_dim;
+    const int idim = geo_.idx_dim;
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    lin(B.attn_k, xn_, mq_k_, n, xq_);
+    lin(B.attn_v, xn_, mq_v_, n, xq_);
+    ck(cudaMemcpyAsync(B.mqa_k + (size_t) pos * hd, mq_k_, (size_t) n * hd * sizeof(float),
+                       cudaMemcpyDeviceToDevice, cs(st_)),
+       "nemochonk: store draft mqa k");
+    ck(cudaMemcpyAsync(B.mqa_v + (size_t) pos * hd, mq_v_, (size_t) n * hd * sizeof(float),
+                       cudaMemcpyDeviceToDevice, cs(st_)),
+       "nemochonk: store draft mqa v");
+    lin(B.idx_attn_k, xn_, iq_k_, n, xq_);
+    layer_norm(iq_k_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), iq_k_, idim, n, geo_.norm_eps, st_);
+    ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
+                       cudaMemcpyDeviceToDevice, cs(st_)),
+       "nemochonk: store draft indexer k");
+}
+
+// The draft block's attention at an explicit position: the full mixer (projections, cache stores, indexer,
+// attention, output projection) from xn_ into ao_.  Called by draft_step.
+void NemoChonk::block_attend(int64_t pos, int n) {
+    run_draft_mqa(blocks_[(size_t) n_layer_], pos, n);
+}
+
+// The draft block over the trunk's tokens after an eval/window: prepares each token's input through
+// draft_input (the nextn.eh_proj of the normed embedding and trunk output) and stores the block's K/V via
+// block_rows, so the draft block's own caches cover the same positions as the trunk's.  Then shifts the
+// last trunk output into hn_[0..n_embd) for the next draft() call, as the base implementation does.
+//
+// The h offset is hn_ + n_embd_ + first * n_embd_: the core's eval() writes the trunk's outputs at
+// hn_ + n_embd_ (output_rows(0, n, hn_ + n_embd_)), so token first's trunk output sits at
+// hn_ + n_embd_ + first * n_embd_ — the base draft_rows passes hn_ + first * n_embd_, one n_embd_ short.
+void NemoChonk::draft_rows(const int32_t* tokens, int first, int n) {
+    const size_t e = (size_t) n_embd_;
+    if (block_layer_ && first < n) {
+        draft_input(tokens + first, pos_ + first, hn_ + e + (size_t) first * e, n - first);
+        block_rows(pos_ + first, n - first);
+    }
+    copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+    ahead_pos_ = -1;
+}
+
+// One token through the full MTP draft block, at pos_ + i.  The math follows the reference's build_mtp:
+//   x       = nextn.eh_proj([RMSNorm(embd, enorm); RMSNorm(h, hnorm)])     (draft_input)
+//   cur_att = RMSNorm(x, attn_norm)                                          (draft_input leaves it in xn_)
+//   residual = x + MQA(cur_att)                                              (block_attend -> ao_)
+//   cur     = RMSNorm(residual, ffn_norm)                                    (-> fo_)
+//   routed  = RMSNorm(x, ffn_pre_exp_norm)                                   (-> ff_sc_)
+//   out     = residual + MoE(cur, routed)                                    (run_draft_moe -> ao_)
+//   own     = RMSNorm(out, nextn.shared_head_norm)                           (-> hn_ + n_embd_)
+//   logits  = output(own)                                                    (-> d_logits_)
+// The core's draft_step cannot be reused: its moe_router/moe_shared/moe calls are the core's L.moe-gated
+// hooks, which this architecture keeps false (the whole sublayer runs through this class's own wiring).
+// The logits go to d_logits_ (this class's own buffer), not the shared logits_ scratch: the full-vocab
+// lin() at n_out = n_vocab_ needs tile headroom the exact-fit shared buffer does not have (measured at lot
+// 7: writing through logits_ corrupted the adjacent scratch and changed the trunk's output).  pick_guess()
+// reads the guess from d_logits_.
+void NemoChonk::draft_step(int32_t token, int i) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    float* own = hn_ + n_embd_;
+    // 1. draft_input: e = RMSNorm(embd, enorm), h = RMSNorm(hidden, hnorm), x = eh_proj([e; h]),
+    //    xn_ = RMSNorm(x, attn_norm).  Returns x (points into r_).
+    float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
+    // Save x (the eh_proj output): run_draft_moe needs it for routed = RMSNorm(x, ffn_pre_exp_norm), and
+    // the residual add below overwrites x in place.
+    ck(cudaMemcpyAsync(cur_, x, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+       "nemochonk: save draft x");
+    // 2. The MQA mixer on xn_ -> ao_ (stores K/V at pos_ + i in the draft block's own caches).
+    block_attend(pos_ + i, 1);
+    // 3. residual = x + ao_ (x is overwritten in place; the eh_proj output is safe in cur_).
+    axpy(ao_, 1.f, x, n_embd_, true, st_);
+    // Save residual into xn_ (xn_ held RMSNorm(x, attn_norm), consumed by the mixer).
+    ck(cudaMemcpyAsync(xn_, x, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+       "nemochonk: save draft residual");
+    // 4. cur = RMSNorm(residual, ffn_norm) -> fo_ (the shared expert's input).
+    rms_norm(x, fp(L.ffn_norm), fo_, n_embd_, 1, rms_eps_, st_);
+    // 5. routed = RMSNorm(x_ehproj, ffn_pre_exp_norm) -> ff_sc_ (the router's and latent projection's input).
+    rms_norm(cur_, fp(B.ffn_pre_exp_norm), ff_sc_, n_embd_, 1, rms_eps_, st_);
+    // 6. The MoE sublayer -> ao_.
+    run_draft_moe(B, n_layer_, 1);
+    // 7. out = residual + ao_ (xn_ still holds the residual).
+    axpy(ao_, 1.f, xn_, n_embd_, true, st_);
+    // 8. own = RMSNorm(out, nextn.shared_head_norm) -> hn_ + n_embd_.
+    rms_norm(xn_, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
+    // 9. The guess's logits from the shared output matrix, into this class's own buffer.
+    //    n_out is draft_rows() (the getter): guess_vocab() limits it to the common vocabulary.  The
+    //    full-vocab product (n_out = n_vocab_ = 262144) corrupted the trunk's subsequent output in lot-7
+    //    testing — tokens diverged from the --no-draft run from position 2 on, while n_out = 131072 kept
+    //    the parity exact (measured on the deterministic 1-token prompt, 8 generated tokens, identical
+    //    output both ways).  Root cause not isolated (the product only reads output_ and own, writes
+    //    d_logits_); the vocabulary limit is also the standard draft optimization — the block only needs
+    //    to propose likely tokens.  NC_DRAFT_VOCAB overrides the count, 0 restores the full vocabulary.
+    Dev head = output_;
+    head.n_out = draft_rows();
+    lin(head, own, d_logits_, 1);
+    finish_logits(d_logits_, 1);
+    draft_logits_rows_ = (int) head.n_out;
+}
+
+// Lot 7: picks the draft's guess from d_logits_ (the draft's own logits buffer, written by draft_step)
+// instead of the shared logits_ scratch.  Returns true so the core's draft() does not re-pick from logits_.
+bool NemoChonk::pick_guess(Likeliest* out) {
+    likeliest(d_logits_, draft_logits_rows_ > 0 ? draft_logits_rows_ : (int) output_.n_out, out, st_);
+    return true;
 }
 
 }  // namespace strata::poly

@@ -120,8 +120,16 @@ constexpr double kProfileSaveMs = 10000.0;
 
 // The most tokens of a window whose guesses are the block's: the token the model has and three guesses, each
 // from the one before.  A repeat of the conversation may fill a longer window (Options::window), and so may a
-// model whose guesses come together (Engine::guesses_at_once()).
+// model whose guesses come together (Engine::guesses_at_once()).  STRATA_BLOCK_WINDOW overrides the count
+// (lot 7 NemoChonk depth sweep 1->5; default unchanged).
 constexpr int kBlockWindow = 4;
+int block_window_cap() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_BLOCK_WINDOW");
+        return e && *e ? std::max(2, std::atoi(e)) : kBlockWindow;
+    }();
+    return v;
+}
 
 // A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.
 // A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
@@ -766,7 +774,7 @@ struct Session {
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
-            const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
+            const int block_window = engine.guesses_at_once() ? most : block_window_cap();
             const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
@@ -779,7 +787,7 @@ struct Session {
                 const bool room = engine.pos() + most <= engine.max_context();
                 const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
-                const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
+                const int repeat_widest = match >= kCopyMatch ? most : std::min(most, block_window_cap());
                 const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,

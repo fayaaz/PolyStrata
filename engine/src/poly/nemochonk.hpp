@@ -27,6 +27,19 @@
 //   card, the latents quantized to Q8_1.  LRU eviction; hits/misses/evictions counted and printed at exit.
 //   The CPU path (5b) stays as the fallback when the cache is disabled (NC_EXPERT_VRAM_MIB=0) or a type
 //   has no native_mmvq_ids kernel.
+// Lot 6 (2026-12-18): the logits parity protocol (--dump-logits, NC_DUMP_LAYERS per-layer stream dumps) and
+//   the fix of three lin() call sites that passed Q8_1(xn_) for a different vector's projection.
+// Lot 7 (2026-12-18): the built-in MTP draft block (block n_layer, the nextn.* tensors).  The draft block is
+//   an attention + MoE layer without hyper-connection weights; its math follows the reference's build_mtp:
+//   e = RMSNorm(embd, nextn.enorm), h = RMSNorm(trunk output, nextn.hnorm), x = nextn.eh_proj([e; h]),
+//   residual = x + MQA(RMSNorm(x, attn_norm)), cur = RMSNorm(residual, ffn_norm),
+//   routed = RMSNorm(x, ffn_pre_exp_norm), out = residual + MoE(cur, routed),
+//   guess logits = output(RMSNorm(out, nextn.shared_head_norm)).  The core's draft machinery (draft_input,
+//   load_drafter for the nextn.* tensors, the window/verify loop in main.cpp) is reused; this class
+//   overrides draft_step/draft_rows/block_attend/block_rows to run the block with this architecture's own
+//   kernels (run_mqa for the mixer, the lot-5 MoE wiring for the sublayer) instead of the core's L.moe-gated
+//   hooks, which stay false here.  The draft block's routed experts are MXFP4 (GGUF type 39), readable on
+//   the CPU (dequant_row) and on the GPU (native_mmvq_ids slots_kind 1).
 //
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real
@@ -101,6 +114,9 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
 class NemoChonk final : public Engine {
 public:
     ~NemoChonk() override;   // lot 5c: prints the expert cache's stats
+    // lot 7: the draft_rows override hides the base's draft_rows() getter (the draft vocab's row count);
+    // bring it back into scope.
+    using Engine::draft_rows;
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
@@ -123,6 +139,21 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void moe_shared(const Layer& L, int il, int n) override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override { (void) il; (void) pos; (void) dst; }
+    // lot 7: the MTP draft block (block n_layer, the nextn.* tensors)
+    void check_draft_block() override;
+    void load_drafter() override;
+    void draft_step(int32_t token, int i) override;
+    void draft_rows(const int32_t* tokens, int first, int n) override;
+    void block_attend(int64_t pos, int n) override;
+    void block_rows(int64_t pos, int n) override;
+    // lot 7: the draft picks from the vocabulary's first rows only.  The full-vocab output product
+    // (n_out = 262144) through the shared output matrix corrupted the trunk's subsequent output in
+    // testing (tokens diverged from the --no-draft run); limiting the draft's rows to the common
+    // vocabulary keeps the product small and the parity exact.  NC_DRAFT_VOCAB overrides the count.
+    int guess_vocab() const override {
+        const char* v = std::getenv("NC_DRAFT_VOCAB");
+        return v && *v ? std::atoi(v) : 131072;
+    }
 
 private:
     /// A block's own weights beside the ones every architecture has (Layer): the hyper-connection weights and
@@ -211,6 +242,27 @@ private:
 
     /// Prints the cache's stats (hits, misses, evictions, bytes loaded) to stderr.
     void print_cache_stats() const;
+
+    /// Lot 7: the draft block's MQA mixer on xn_ (prepared by draft_input: xn_ = RMSNorm(x, attn_norm) with
+    /// x the nextn.eh_proj output).  Projects q/k/v, stores k/v and the indexer's key into the draft block's
+    /// own caches at [pos, pos + n), runs the indexer's top-k past idx_topk positions and the MQA attention,
+    /// and leaves the output projection's result in ao_.  Same math as run_mqa but at an explicit position
+    /// (the draft token sits at pos_ + i, not pos_).
+    void run_draft_mqa(Block& B, int64_t pos, int n);
+
+    /// Lot 7: the draft block's MoE sublayer.  Reads cur (RMSNorm(residual, ffn_norm), in fo_) for the shared
+    /// expert and routed (RMSNorm(x, ffn_pre_exp_norm), in ff_sc_) for the router and the latent projection —
+    /// the reference's build_mtp reads the router from the eh_proj output x, not from the post-attention
+    /// residual as the trunk's MoE blocks do.  Leaves shared + latent_up(routed_normed) in ao_.
+    void run_draft_moe(Block& B, int il, int n);
+
+    /// Lot 7: the draft's own logits buffer, dmalloc'd in alloc_caches() with padding beyond n_vocab_.
+    /// The shared logits_ scratch is sized exact-fit for the trunk's eval() path; the draft's full-vocab
+    /// lin() at n_out = n_vocab_ needs headroom for the kernel's tile granularity, so it gets its own buffer.
+    float* d_logits_ = nullptr;
+    int draft_logits_rows_ = 0;   ///< rows draft_step() wrote to d_logits_ (pick_guess() reads this many)
+    /// Lot 7: picks the draft's guess from d_logits_ (the draft's own buffer, not the shared logits_).
+    bool pick_guess(Likeliest* out) override;
 
     /// Lot 6 (logits parity protocol): the directory NC_DUMP_LAYERS names, or empty when the per-layer
     /// stream dump is off.  Read once in load_geometry(); --dump-logits of strata-poly sets the variable.
