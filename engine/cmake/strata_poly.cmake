@@ -452,6 +452,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_include_directories(poly_nemochonk_moe_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
   target_link_libraries(poly_nemochonk_moe_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  if(TARGET strata_kernels)
+    # lot 5c: the GPU grouped routed experts' chain test calls native_mmvq_ids / native_quantize_q8_1 /
+    # native_q8_1_bytes from strata_kernels
+    target_link_libraries(poly_nemochonk_moe_test PRIVATE strata_kernels)
+  endif()
   if(TARGET strata_quant)
     # the lot-5b CPU routed experts' math pattern test reads strata::quant's dequant_row
     target_link_libraries(poly_nemochonk_moe_test PRIVATE strata_quant)

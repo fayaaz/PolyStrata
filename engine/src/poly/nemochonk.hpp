@@ -18,6 +18,15 @@
 //   probabilities normalized and scaled by expert_weights_scale), latent projections and shared expert.
 //   5b: the routed experts on the CPU from the mapped file (dequant_row + double dots, parallel over
 //   the unique experts; the GPU grouped kernels and the expert cache are lot 5c).
+// Lot 5c (2026-12-18): the routed experts on the GPU through a VRAM expert cache.  The cache is a global
+//   pool of expert slots (one (block, expert)'s up+down bytes a slot) carried by this class — NOT by the
+//   core's Layer.slot machinery, which is gated on L.moe (kept false, see load_layer): the zero-byte-diff
+//   constraint on the Strata core forbids touching engine.cpp's MoE paths, and setting L.moe crashes them
+//   (lot 4's SIGSEGV).  The grouped products reuse the core's native_mmvq_ids (the same launch moe_card
+//   uses for the other architectures): a device table of per-expert VRAM pointers, the router's ids on the
+//   card, the latents quantized to Q8_1.  LRU eviction; hits/misses/evictions counted and printed at exit.
+//   The CPU path (5b) stays as the fallback when the cache is disabled (NC_EXPERT_VRAM_MIB=0) or a type
+//   has no native_mmvq_ids kernel.
 //
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real
@@ -90,6 +99,8 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
 /// wiring) with the dense upload, and the recurrent Householder mixer with its caches.  The attention blocks'
 /// mixer (MQA + lightning indexer, lot 4) and the FFN/MoE sublayers (lot 5) still throw their named errors.
 class NemoChonk final : public Engine {
+public:
+    ~NemoChonk() override;   // lot 5c: prints the expert cache's stats
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
@@ -139,6 +150,11 @@ private:
         const uint8_t* exp_down = nullptr;
         uint32_t up_type = 0, down_type = 0;            ///< GGUF type ids (strata::quant::Type's values)
         size_t up_stride = 0, down_stride = 0;         ///< one expert's bytes in the file
+        // the expert cache's device pointer table (lot 5c): n_expert entries, entry e the VRAM address of
+        // expert e's up bytes (its down bytes at + up_stride), or null when e is not cached.  Uploaded
+        // from h_xtable whenever the cache changes an entry of this block.
+        void** d_xtable = nullptr;
+        std::vector<void*> h_xtable;                     ///< the host staging of d_xtable
         // the recurrent caches, points into state_ assigned by alloc_caches() (lot 3)
         float* past = nullptr;   ///< the short conv's past inputs, (conv_k - 1) * conv_dim floats
         float* s = nullptr;      ///< the Householder state, n_group * state * state floats
@@ -173,6 +189,28 @@ private:
     /// down to pinned host memory, each selected expert's up/activation/down in float from its GGUF
     /// bytes, weighted into h_routed_, back up to ff_routed_.
     void cpu_routed_experts(Block& B, int il, int n);
+
+    /// The routed experts on the GPU through the VRAM expert cache (lot 5c): the cache ensures every
+    /// selected expert's up+down bytes are in VRAM (loading the misses from the mapped file, evicting
+    /// LRU when the arena is full), then the grouped products run on the card through native_mmvq_ids —
+    /// the up projections into ff_gup_, the squared-ReLU clamp 16 in place, the down projections into
+    /// ff_gdown_, and moe_sum's weighted combination into ff_routed_.  Falls back to cpu_routed_experts
+    /// when the cache is disabled or a type has no native_mmvq_ids kernel.
+    void gpu_routed_experts(Block& B, int il, int n);
+
+    /// Allocates the expert cache's VRAM arena and device tables (lot 5c), on the first
+    /// gpu_routed_experts call: sized from cudaMemGetInfo's free VRAM at that point (the engine's own
+    /// allocations are done) capped by NC_EXPERT_VRAM_MIB, leaving a safety margin for the attention
+    /// caches' growth.  No-op when the cache is disabled or already allocated.
+    void ensure_cache_allocated();
+
+    /// The expert cache (lot 5c): ensures expert e of block il is in VRAM, loading it from the mapped
+    /// file on a miss (evicting the LRU slot when the arena is full) and updating the block's device
+    /// table.  Returns the VRAM address of the expert's up bytes.
+    uint8_t* expert_in_vram(Block& B, int il, int e);
+
+    /// Prints the cache's stats (hits, misses, evictions, bytes loaded) to stderr.
+    void print_cache_stats() const;
 
     NemochonkGeometry geo_;
     std::vector<NemochonkTensor> inventory_;   ///< the file's expected tensors, from load_geometry()
@@ -209,6 +247,31 @@ private:
     float *h_routed_ = nullptr;   ///< the routed experts' output on pinned host memory (H2D, lot 5b)
     int32_t *h_ids_ = nullptr;    ///< the router's ids on pinned host memory (D2H, lot 5b)
     float *h_w_ = nullptr;        ///< the router's weights on pinned host memory (D2H, lot 5b)
+    // the GPU routed experts' scratch (lot 5c), carved from the core's arena by assign_scratch()
+    float *ff_gup_ = nullptr;     ///< the grouped up projections + activation in place (rows * n_used * ff_exp)
+    float *ff_gdown_ = nullptr;   ///< the grouped down projections (rows * n_used * latent)
+    void *xq_lat_ = nullptr;      ///< the latents quantized to Q8_1 (rows * q8_1_bytes(latent) bytes)
+    void *q8_act_ = nullptr;      ///< the grouped activations quantized to Q8_1 (rows * n_used * q8_1_bytes(ff_exp))
+    // the VRAM expert cache (lot 5c): a global pool of slots, one (block, expert)'s up+down bytes a slot,
+    // LRU-evicted.  Carried here (not in Layer) because the core's expert machinery is gated on L.moe,
+    // which this architecture keeps false (see load_layer) — the zero-byte-diff constraint.
+    struct XSlot {
+        int il = -1, e = -1;        ///< the (block, expert) this slot holds, -1 when free
+        uint8_t* ptr = nullptr;     ///< into xarena_
+        uint64_t last = 0;          ///< the LRU tick of its last use
+    };
+    uint8_t* xarena_ = nullptr;     ///< the VRAM arena the slots are carved from
+    size_t xarena_bytes_ = 0;       ///< its size, from NC_EXPERT_VRAM_MIB (0: the cache is disabled)
+    size_t xcap_bytes_ = 0;         ///< the NC_EXPERT_VRAM_MIB cap (0: disabled)
+    size_t xchunk_bytes_ = 0;       ///< one chunk's bytes: the largest (up_stride + down_stride) over blocks
+    size_t xchunks_ = 0;            ///< the arena's chunk count
+    bool xconfigured_ = false;      ///< alloc_caches() has read the configuration (blocks, chunk, cap)
+    std::vector<XSlot> xslots_;     ///< one per chunk
+    std::vector<int> xmap_;         ///< (moe block index * n_expert + e) -> chunk index, or -1
+    std::vector<int> xmoe_blocks_;  ///< the block indices that have a MoE, in order (xmap_'s block axis)
+    uint64_t xtick_ = 0;            ///< the LRU clock
+    uint64_t xhit_ = 0, xmiss_ = 0, xevict_ = 0, xbytes_ = 0;   ///< stats, printed by print_cache_stats()
+    bool xgpu_ok_ = false;          ///< every MoE block's types have a native_mmvq_ids kernel
 };
 
 }  // namespace strata::poly
