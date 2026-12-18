@@ -1,0 +1,348 @@
+// src/poly/nemochonk.cpp - the lot-1 socle of the NemoChonk port: geometry, inventory, structure check, and
+// the engine class shell.  The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master
+// 752103e9 (PRs #35028/#35052); the inventory rules below were cross-checked tensor by tensor against the real
+// GGUF headers (tmp/w7/crosscheck_inventaire.py: 1075/1075 on the official IQ2_M with its built-in MTP block,
+// 1048/1048 on the IQ2_S without one).
+//
+// Lot 1 implements no kernel.  load_geometry() and load_layer() validate the file's structure; every compute
+// hook throws a named error pointing at lots 2-5; check_nemochonk_structure() is the lot's exit check, read-only
+// and without a GPU.
+#include "nemochonk.hpp"
+
+#include "runtime.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+
+namespace strata::poly {
+namespace {
+
+/// The metadata key of the file's own architecture ("nemochonk." here), as meta_in() builds it.
+std::string arch_prefix(const Shards& g) {
+    const MetaValue* arch = g.get("general.architecture");
+    if (!arch) throw std::runtime_error("the GGUF has no general.architecture");
+    return arch->s + ".";
+}
+
+const MetaValue* find_key(const Shards& g, const std::string& pre, const char* key) {
+    return g.get(pre + key);
+}
+
+[[noreturn]] void bad(const std::string& what) {
+    throw std::runtime_error("unsupported model: " + what);
+}
+
+/// A scalar metadata key the file must have.
+int64_t scalar_i(const Shards& g, const std::string& pre, const char* key) {
+    const MetaValue* v = find_key(g, pre, key);
+    if (!v) bad(std::string("the GGUF has no ") + pre + key);
+    if (v->type == MetaType::ARRAY) bad(std::string(pre) + key + " is an array where a scalar is expected");
+    return (int64_t) v->u;
+}
+
+double scalar_f(const Shards& g, const std::string& pre, const char* key) {
+    const MetaValue* v = find_key(g, pre, key);
+    if (!v) bad(std::string("the GGUF has no ") + pre + key);
+    if (v->type == MetaType::ARRAY) bad(std::string(pre) + key + " is an array where a scalar is expected");
+    return v->num();
+}
+
+/// A per-block metadata key: an array of block_count entries, or a scalar broadcast to every block (the
+/// reference loader's get_key_or_arr takes both).
+std::vector<int> per_block(const Shards& g, const std::string& pre, const char* key, int block_count) {
+    const MetaValue* v = find_key(g, pre, key);
+    if (!v) bad(std::string("the GGUF has no ") + pre + key);
+    if (v->type != MetaType::ARRAY) return std::vector<int>((size_t) block_count, (int) v->u);
+    if ((int) v->items.size() != block_count)
+        bad(std::string(pre) + key + " has " + std::to_string(v->items.size()) + " entries for " +
+            std::to_string(block_count) + " blocks");
+    std::vector<int> out;
+    out.reserve(v->items.size());
+    for (const MetaValue& it : v->items) out.push_back((int) it.u);
+    return out;
+}
+
+/// A tensor's leading dims: the nemochonk converter pads shapes with trailing 1s ([n_in, n_out, 1, 1]).
+std::vector<int64_t> leading_dims(const TensorInfo& t) {
+    std::vector<int64_t> d;
+    d.reserve(t.shape.size());
+    for (uint64_t x : t.shape) d.push_back((int64_t) x);
+    while (d.size() > 1 && d.back() == 1) d.pop_back();
+    return d;
+}
+
+std::string dims_str(const std::vector<int64_t>& d) {
+    std::string s = "[";
+    for (size_t i = 0; i < d.size(); ++i) {
+        if (i) s += ", ";
+        s += std::to_string(d[i]);
+    }
+    return s + "]";
+}
+
+/// Checks one tensor of the inventory against the file; returns false (after printing) on a mismatch.
+bool check_one(const Shards& g, const NemochonkTensor& e, int& problems) {
+    const TensorInfo* t = g.find(e.name);
+    if (!t) {
+        std::fprintf(stderr, "strata-poly: nemochonk: MISSING tensor %s (expected %s)\n", e.name.c_str(),
+                     dims_str(e.dims).c_str());
+        ++problems;
+        return false;
+    }
+    const std::vector<int64_t> have = leading_dims(*t);
+    if (have != e.dims) {
+        std::fprintf(stderr, "strata-poly: nemochonk: SHAPE %s is %s, expected %s\n", e.name.c_str(),
+                     dims_str(have).c_str(), dims_str(e.dims).c_str());
+        ++problems;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+NemochonkGeometry parse_nemochonk_geometry(const Shards& g) {
+    const std::string pre = arch_prefix(g);
+    if (pre != "nemochonk.") bad("the file's architecture is '" + pre.substr(0, pre.size() - 1) + "', not nemochonk");
+    NemochonkGeometry geo;
+    geo.block_count = (int) scalar_i(g, pre, "block_count");
+    if (const MetaValue* n = find_key(g, pre, "nextn_predict_layers")) geo.nextn = (int) n->u;
+    if (geo.nextn < 0 || geo.nextn > 1) bad("invalid NemoChonk layer count (nextn_predict_layers > 1)");
+    geo.n_layer = geo.block_count - geo.nextn;
+    if (geo.n_layer <= 0 || geo.block_count <= 0) bad("invalid NemoChonk layer count");
+    geo.n_embd = (int) scalar_i(g, pre, "embedding_length");
+    geo.n_vocab = (int) scalar_i(g, pre, "vocab_size");
+    geo.n_head = (int) scalar_i(g, pre, "attention.head_count");
+    geo.head_dim = (int) scalar_i(g, pre, "attention.key_length");
+    if (scalar_i(g, pre, "attention.value_length") != geo.head_dim)
+        bad("the keys and values have different widths");
+    geo.kv_heads = per_block(g, pre, "attention.head_count_kv", geo.block_count);
+    geo.ff_dense = per_block(g, pre, "feed_forward_length", geo.block_count);
+    geo.ff_exp = per_block(g, pre, "expert_feed_forward_length", geo.block_count);
+    geo.n_expert = (int) scalar_i(g, pre, "expert_count");
+    geo.n_used = (int) scalar_i(g, pre, "expert_used_count");
+    geo.n_shared = (int) scalar_i(g, pre, "expert_shared_count");
+    geo.latent = (int) scalar_i(g, pre, "moe_latent_size");
+    geo.idx_heads = (int) scalar_i(g, pre, "attention.indexer.head_count");
+    geo.idx_dim = (int) scalar_i(g, pre, "attention.indexer.key_length");
+    geo.idx_topk = (int) scalar_i(g, pre, "attention.indexer.top_k");
+    geo.conv_k = (int) scalar_i(g, pre, "ssm.conv_kernel");
+    geo.n_group = (int) scalar_i(g, pre, "ssm.group_count");
+    geo.state = (int) scalar_i(g, pre, "ssm.state_size");
+    geo.dt_rank = (int) scalar_i(g, pre, "ssm.time_step_rank");
+    geo.inner = (int) scalar_i(g, pre, "ssm.inner_size");
+    geo.hc = (int) scalar_i(g, pre, "hyper_connection.count");
+    geo.rope_base = (float) scalar_f(g, pre, "rope.freq_base");
+    geo.rms_eps = (float) scalar_f(g, pre, "attention.layer_norm_rms_epsilon");
+    geo.norm_eps = (float) scalar_f(g, pre, "attention.layer_norm_epsilon");
+    geo.gating = (int) scalar_i(g, pre, "expert_gating_func");
+    if (const MetaValue* v = find_key(g, pre, "expert_weights_norm")) geo.w_norm = v->u != 0;
+    if (const MetaValue* v = find_key(g, pre, "expert_weights_scale")) geo.w_scale = (float) v->num();
+    if (const MetaValue* v = find_key(g, pre, "router_bias_space")) geo.bias_space = v->s;
+
+    // The reference loader's hard checks (src/models/nemochonk.cpp, load_arch_hparams), calqued:
+    if (geo.bias_space != "score" && geo.bias_space != "logit") bad("unsupported NemoChonk router bias space");
+    if (geo.state != 128 || geo.dt_rank != geo.n_group || geo.n_group == 0 || geo.n_group > 256 ||
+        geo.inner != 64 * geo.n_group || geo.conv_k != 4 || geo.hc != 3 || geo.gating != 2 ||
+        geo.n_shared != 1 || geo.idx_topk == 0)
+        bad("unsupported NemoChonk configuration (state/dt_rank/group/inner/conv/hc/gating/shared/top_k)");
+    if (geo.n_embd <= 0) bad("invalid NemoChonk embedding length");
+    if (geo.idx_dim == 0 || geo.idx_heads == 0) bad("invalid NemoChonk indexer dimensions");
+    if (geo.n_head == 0 || geo.head_dim == 0) bad("invalid NemoChonk attention dimensions");
+    geo.conv_dim = geo.n_embd + geo.r * (geo.n_embd + geo.inner);
+    for (int il = 0; il < geo.block_count; ++il) {
+        if (geo.is_draft(il) && (!geo.is_attn(il) || !geo.has_moe(il) || geo.has_dense(il)))
+            bad("expected a NemoChonk MTP attention and MoE layer");
+        if (geo.is_attn(il) && geo.kv_heads[(size_t) il] != 1)
+            bad("invalid NemoChonk attention head counts in layer " + std::to_string(il));
+        if (geo.has_moe(il)) {
+            if (geo.n_used == 0 || geo.n_used > geo.n_expert)
+                bad("invalid NemoChonk active expert count in layer " + std::to_string(il));
+            if (geo.latent == 0) bad("invalid NemoChonk expert dimensions in layer " + std::to_string(il));
+        }
+        if (!geo.is_attn(il) && (geo.has_dense(il) && geo.has_moe(il)))
+            bad("a NemoChonk layer with both a dense FFN and a MoE in layer " + std::to_string(il));
+    }
+    return geo;
+}
+
+std::vector<NemochonkTensor> nemochonk_inventory(const NemochonkGeometry& geo) {
+    std::vector<NemochonkTensor> out;
+    auto add = [&](const std::string& name, std::vector<int64_t> dims) {
+        out.push_back(NemochonkTensor{name, std::move(dims)});
+    };
+    const int64_t e = geo.n_embd, v = geo.n_vocab, hc = geo.hc;
+    // the file's own tensors
+    add("token_embd.weight", {e, v});
+    add("output.weight", {e, v});
+    add("output_norm.weight", {e});
+    add("hc_head_read.weight", {hc});
+    for (int il = 0; il < geo.block_count; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        const bool attn = geo.is_attn(il), draft = geo.is_draft(il);
+        const bool dense = geo.has_dense(il), moe = geo.has_moe(il);
+        const int64_t kvh = geo.kv_heads[(size_t) il], ffd = geo.ff_dense[(size_t) il], ffe = geo.ff_exp[(size_t) il];
+        add(p + "attn_norm.weight", {e});
+        if (attn) {
+            // MQA mixer + the lightning indexer
+            add(p + "attn_q.weight", {e, (int64_t) geo.n_head * geo.head_dim});
+            add(p + "attn_k.weight", {e, kvh * geo.head_dim});
+            add(p + "attn_v.weight", {e, kvh * geo.head_dim});
+            add(p + "attn_output.weight", {(int64_t) geo.n_head * geo.head_dim, e});
+            add(p + "indexer.attn_k.weight", {e, geo.idx_dim});
+            add(p + "indexer.attn_q_b.weight", {e, (int64_t) geo.idx_heads * geo.idx_dim});
+            add(p + "indexer.k_norm.weight", {geo.idx_dim});
+            add(p + "indexer.k_norm.bias", {geo.idx_dim});
+            add(p + "indexer.q_norm.weight", {e});
+            add(p + "indexer.q_norm.bias", {e});
+            add(p + "indexer.proj.weight", {e, geo.idx_heads});
+        } else {
+            // recurrent GDP mixer: Householder r steps (attn_k carries r*n_embd columns, attn_v r*inner)
+            add(p + "attn_q.weight", {e, e});
+            add(p + "attn_k.weight", {e, (int64_t) geo.r * e});
+            add(p + "attn_v.weight", {e, (int64_t) geo.r * geo.inner});
+            add(p + "attn_output.weight", {geo.inner, e});
+            add(p + "attn_gate.weight", {e, geo.inner});
+            add(p + "ssm_a.weight", {geo.n_group});
+            add(p + "ssm_alpha.weight", {e, geo.n_group});
+            add(p + "ssm_beta.weight", {e, (int64_t) geo.r * geo.n_group});
+            add(p + "ssm_conv1d.weight", {geo.conv_k, geo.conv_dim});
+            add(p + "ssm_dt.bias", {geo.n_group});
+            add(p + "ssm_norm.weight", {geo.inner});
+        }
+        if (!draft) {
+            add(p + "hc_attn_read.weight", {hc});
+            add(p + "hc_attn_write.weight", {hc});
+            add(p + "hc_attn_mix.weight", {hc, hc});
+        }
+        if (dense || moe) {
+            add(p + "ffn_norm.weight", {e});
+            if (!draft) {
+                add(p + "hc_ffn_read.weight", {hc});
+                add(p + "hc_ffn_write.weight", {hc});
+                add(p + "hc_ffn_mix.weight", {hc, hc});
+            }
+        }
+        if (dense) {
+            add(p + "ffn_up.weight", {e, ffd});
+            add(p + "ffn_down.weight", {ffd, e});
+        }
+        if (moe) {
+            // the latent MoE: router, bias, the projections around the experts, the experts (up/down only,
+            // in the latent space), and the shared expert in the model's own space
+            add(p + "ffn_gate_inp.weight", {e, geo.n_expert});
+            add(p + "exp_probs_b.bias", {geo.n_expert});
+            add(p + "ffn_latent_down.weight", {e, geo.latent});
+            add(p + "ffn_latent_up.weight", {geo.latent, e});
+            add(p + "ffn_routed_norm.weight", {geo.latent});
+            add(p + "ffn_pre_exp_norm.weight", {e});
+            add(p + "ffn_up_exps.weight", {geo.latent, ffe, geo.n_expert});
+            add(p + "ffn_down_exps.weight", {ffe, geo.latent, geo.n_expert});
+            add(p + "ffn_up_shexp.weight", {e, ffe});
+            add(p + "ffn_down_shexp.weight", {ffe, e});
+            if (!draft) add(p + "hc_moe_read.weight", {hc});
+        }
+        if (draft) {
+            add(p + "nextn.eh_proj.weight", {2 * e, e});
+            add(p + "nextn.enorm.weight", {e});
+            add(p + "nextn.hnorm.weight", {e});
+            add(p + "nextn.shared_head_norm.weight", {e});
+        }
+    }
+    return out;
+}
+
+int check_nemochonk_structure(const std::string& path, const std::vector<std::string>& shards) {
+    Shards g(path, shards);
+    const MetaValue* arch = g.get("general.architecture");
+    if (!arch || arch->s != "nemochonk")
+        throw std::runtime_error(path + " is a '" + (arch ? arch->s : "?") +
+                                 "' model: --check-structure knows nemochonk only (lot 1)");
+    const NemochonkGeometry geo = parse_nemochonk_geometry(g);
+    const std::vector<NemochonkTensor> inventory = nemochonk_inventory(geo);
+    std::fprintf(stderr,
+                 "strata-poly: nemochonk: %d blocks (%d model + %d MTP draft), n_embd %d, vocab %d, %d experts "
+                 "top-%d, latent %d, indexer %dx%d top-%d, ssm group %d state %d inner %d, hc x%d\n",
+                 geo.block_count, geo.n_layer, geo.nextn, geo.n_embd, geo.n_vocab, geo.n_expert, geo.n_used,
+                 geo.latent, geo.idx_heads, geo.idx_dim, geo.idx_topk, geo.n_group, geo.state, geo.inner, geo.hc);
+    int problems = 0, ok = 0;
+    std::set<std::string> expected;
+    for (const NemochonkTensor& e : inventory) {
+        expected.insert(e.name);
+        if (check_one(g, e, problems)) ++ok;
+    }
+    // no tensor of the file may be outside the inventory
+    g.each([&](const TensorInfo& t) {
+        if (expected.find(t.name) == expected.end()) {
+            std::fprintf(stderr, "strata-poly: nemochonk: UNEXPECTED tensor %s %s\n", t.name.c_str(),
+                         shape_of(t).c_str());
+            ++problems;
+        }
+    });
+    if (problems)
+        throw std::runtime_error("nemochonk structure check failed: " + std::to_string(problems) + " problem(s) in " +
+                                 path);
+    std::fprintf(stderr, "strata-poly: nemochonk: structure OK: %d tensors present with their expected shapes\n", ok);
+    return ok;
+}
+
+// ---- the engine class (lot 1: structure only) ----
+
+void NemoChonk::not_implemented(const char* what) const {
+    throw std::runtime_error(std::string("nemochonk: ") + what +
+                             " is not implemented yet: lot 1 (2026-12-18) validates the structure only; the "
+                             "kernels (Householder r=3, latent MoE, indexer, HC x3) are lots 2-5. Use "
+                             "--check-structure to validate the file without a GPU.");
+}
+
+void NemoChonk::load_geometry() {
+    check_tu_abi("nemochonk");
+    load_shape();
+    geo_ = parse_nemochonk_geometry(*gg_);
+    inventory_ = nemochonk_inventory(geo_);
+    // the widths the core sizes its scratch from: the dense FFN's and the shared expert's (the routed experts'
+    // n_ff_exp_ came from load_shape()'s per-layer read)
+    n_ff_ = 0;
+    for (int il = 0; il < geo_.n_layer; ++il) n_ff_ = std::max(n_ff_, geo_.ff_dense[(size_t) il]);
+    n_ff_shexp_ = n_ff_exp_;
+    // this architecture puts no limit on a SwiGLU's inputs (its activation is the squared ReLU of lot 5)
+    clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
+    clamp_shexp_ = clamp_exp_;
+    // the file's own tensors beside the ones the core checks (token_embd, output, output_norm)
+    int problems = 0;
+    for (const NemochonkTensor& e : inventory_)
+        if (e.name.find("blk.") != 0 && e.name != "token_embd.weight" && e.name != "output.weight" &&
+            e.name != "output_norm.weight")
+            check_one(*gg_, e, problems);
+    if (problems) throw std::runtime_error("nemochonk: " + std::to_string(problems) + " bad top-level tensor(s)");
+}
+
+void NemoChonk::begin_pass() { checked_ = 0; }
+
+void NemoChonk::load_layer(int il) {
+    // Lot 1: validate the block's tensors against the inventory; the uploads to VRAM come with the kernels
+    // (lots 2-5).  The prefix selects the block's entries (the draft block among them when the core runs it).
+    const std::string p = "blk." + std::to_string(il) + ".";
+    int problems = 0;
+    for (const NemochonkTensor& e : inventory_) {
+        if (e.name.compare(0, p.size(), p) != 0) continue;
+        if (check_one(*gg_, e, problems)) ++checked_;
+    }
+    if (problems)
+        throw std::runtime_error("nemochonk: block " + std::to_string(il) + " has " +
+                                 std::to_string(problems) + " missing or mis-shaped tensor(s)");
+}
+
+void NemoChonk::alloc_caches() { not_implemented("alloc_caches (attention caches, recurrent state)"); }
+void NemoChonk::layer_head(Layer&, int, int) { not_implemented("layer_head"); }
+void NemoChonk::layer_tail(Layer&, int, int) { not_implemented("layer_tail"); }
+void NemoChonk::output_rows(int, int, float*) { not_implemented("output_rows"); }
+void NemoChonk::route(int, const float*, int32_t, int*, float*, float*) const {
+    not_implemented("route (sigmoid + bias + norm + scale)");
+}
+void NemoChonk::moe_shared(const Layer&, int, int) { not_implemented("moe_shared"); }
+
+}  // namespace strata::poly

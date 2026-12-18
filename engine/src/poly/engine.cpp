@@ -11,6 +11,7 @@
 #include "kolibri1.hpp"
 #include "lfm2moe.hpp"
 #include "flint.hpp"
+#include "nemochonk.hpp"   // lot 1 of the NemoChonk port: socle + registre, structure only
 #include "inkling2.hpp" // its kernels: inkling2.cu, and metal/src/poly/inkling.cpp on Metal
 #include "qwen4.hpp"
 #include "qwen4_loop.hpp"    // its kernels: qwen4.cu, and metal/src/poly/qwen4.cpp on Metal
@@ -2482,6 +2483,21 @@ float Engine::shape_f(const char* key) const {
     return (float) v->f;
 }
 
+// A shape number a converter may write per layer (an array in the GGUF): the largest positive entry, every
+// entry being 0 or that largest.  A scalar reads exactly as shape_i() does.  Lot 1 of the nemochonk port:
+// its converter writes expert_feed_forward_length per block; no architecture this engine ran before writes
+// an array here, so nothing changes for them.
+static int per_layer_shape_i(const MetaValue* v, const char* key) {
+    if (v->type != MetaType::ARRAY) return (int) v->u;
+    int64_t best = 0;
+    for (const MetaValue& it : v->items) best = std::max(best, (int64_t) it.u);
+    for (const MetaValue& it : v->items)
+        if (it.u != 0 && (int64_t) it.u != best)
+            throw std::runtime_error(std::string("unsupported model: ") + key +
+                                     " is per-layer and mixes widths (0 and " + std::to_string(best) + " among others)");
+    return (int) best;
+}
+
 // What every architecture's file says of the model: its layers, its width, its vocabulary and its experts.
 //
 // The block that guesses a second token after the model's own is one more block after the model's.  It is the
@@ -2511,7 +2527,12 @@ void Engine::load_shape() {
     rms_eps_ = shape_f("attention.layer_norm_rms_epsilon");
     n_expert_ = shape_i("expert_count");
     n_used_ = shape_i("expert_used_count");
-    n_ff_exp_ = shape_i("expert_feed_forward_length");
+    // nemochonk writes this key per block (an array); the other architectures write a scalar, read as before
+    const MetaValue* efe = meta_in(*gg_, "expert_feed_forward_length");
+    if (!efe)
+        throw std::runtime_error("the GGUF has no " + gg_->get("general.architecture")->s +
+                                 ".expert_feed_forward_length");
+    n_ff_exp_ = per_layer_shape_i(efe, "expert_feed_forward_length");
     const MetaValue* shexp = meta_in(*gg_, "expert_shared_feed_forward_length");
     n_ff_shexp_ = shexp ? (int) shexp->u : n_ff_exp_;
 
@@ -2795,6 +2816,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
+        if (name == "nemochonk") return std::make_unique<NemoChonk>();   // lot 1: structure only, kernels are lots 2-5
         if (inkling) return std::make_unique<Inkling2>();
 #if defined(STRATA_GPU_SYCL)
         // Qwen4's kernels (qwen4.cu, dflash2_poly.cu) are not on SYCL yet: said here, not at its first kernel
@@ -4804,6 +4826,15 @@ void Engine::follow(int written) {
     }
 }
 
+// A tensor's leading dims: some converters pad a shape with trailing 1s ([n_in, n_out, 1, 1]).  Lot 1 of the
+// nemochonk port: its converter writes every tensor that way, so the checks that read a fixed rank strip the
+// padding first — which changes nothing for the files that write exact ranks.
+static std::vector<uint64_t> leading_dims(const TensorInfo& t) {
+    std::vector<uint64_t> d = t.shape;
+    while (d.size() > 1 && d.back() == 1) d.pop_back();
+    return d;
+}
+
 void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
     gpu::metal::set_optimize(o.metal_optimize);
@@ -5128,7 +5159,8 @@ void Engine::load(const Options& o) {
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
-    if (!te || te->shape.size() != 2 || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
+    const std::vector<uint64_t> te_dims = te ? leading_dims(*te) : std::vector<uint64_t>{};
+    if (!te || te_dims.size() != 2 || (int64_t) te_dims[0] != n_embd_ || (int64_t) te_dims[1] != n_vocab_ ||
         type_block_values(te->type) <= 0 || n_embd_ % type_block_values(te->type) != 0 ||
         (te->type != kTypeF32 && !type_converts(te->type)))
         throw std::runtime_error("token_embd.weight must be [" + std::to_string(n_embd_) + ", " +

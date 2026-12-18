@@ -7,6 +7,7 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "engine.hpp"
+#include "nemochonk.hpp"   // --check-structure: the lot-1 read-only structure check (nemochonk)
 #include "sampler.hpp"
 #include "guesses.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -2469,6 +2470,8 @@ void usage() {
                  "  --images FILE          with --tokens: the prompt's pictures, as strata-vision writes them\n"
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
+                 "  --check-structure      read-only check of a nemochonk file's structure (lot 1 of its port):\n"
+                 "                         metadata + every tensor's presence and shape, no GPU, no VRAM\n"
                  "  --top-probs N          with --tokens: print the N most likely ids of every step to stderr\n"
                  "  --follow ID,ID,...     with --tokens: write these tokens in place of the ones picked, for\n"
                  "                         --top-probs of the same answer under other settings (--tokens, --follow\n"
@@ -2577,6 +2580,7 @@ int main(int argc, char** argv) {
     CacheFlags cache;
     Sampling s;
     bool want_serve = false;
+    bool check_structure = false;   // --check-structure: validate the file's structure, no GPU
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
@@ -2735,6 +2739,7 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
         else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
         else if (a == "--dump-layers") o.dump = true;
+        else if (a == "--check-structure") check_structure = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
@@ -2763,6 +2768,22 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "strata-poly: unknown option %s (run with --help to list supported options)\n", a.c_str());
             return 2;
+        }
+    }
+    // --check-structure: the lot-1 exit check of the nemochonk port.  Read-only (the header is all that is
+    // read), without a GPU and without allocating VRAM: it never constructs an Engine.
+    if (check_structure) {
+        if (o.model.empty()) {
+            std::fprintf(stderr, "strata-poly: --check-structure needs --model FILE.gguf\n");
+            return 2;
+        }
+        try {
+            const int n = strata::poly::check_nemochonk_structure(o.model, o.shards);
+            std::fprintf(stderr, "strata-poly: --check-structure: %d tensors OK\n", n);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: %s\n", e.what());
+            return 1;
         }
     }
     if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {

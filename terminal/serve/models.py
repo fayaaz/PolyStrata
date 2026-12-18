@@ -34,6 +34,7 @@ BACKENDS = {
     "lfm2moe": "lfm2moe",
     "flint": "flint",
     "kolibri1": "kolibri1",
+    "nemochonk": "nemochonk",   # Mistral 5 Nano (lot 1 of its port: structure only, kernels are lots 2-5)
     "laguna": "laguna",
     "inkling2_loop": "inkling2_loop",
     "inkling2": "inkling2_loop",   # Unsloth's top-level files: the same engine (inkling2.cpp)
