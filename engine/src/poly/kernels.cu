@@ -5931,10 +5931,17 @@ void nc_hh_step(const float* qm, const float* km, const float* vm, const float* 
 // block then sums the heads' relu(dot) * w in shared memory.
 __global__ void nc_idx_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                      const float* __restrict__ k, float* __restrict__ score,
-                                     int dim, int heads, int n_kv, float w_scale) {
+                                     int dim, int heads, int n_kv, float w_scale, int64_t pos) {
     __shared__ float part[32];
     const int j = blockIdx.x, t = blockIdx.y;
     const int h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    // Lot 9: the causal mask.  Row t is the token at position pos + t (pos < 0: no mask, the caller's rows are all
+    // at or past n_kv - 1): a key after it scores -inf, so the top-k never prefers a future position of a prompt
+    // batch.  Uniform across the block (blockIdx only), so no thread skips the __syncthreads below alone.
+    if (pos >= 0 && (int64_t) j > pos + t) {
+        if (threadIdx.x == 0) score[(size_t) t * n_kv + j] = -INFINITY;
+        return;
+    }
     if (h >= heads) return;
     const float* qh = q + ((size_t) t * heads + h) * dim;
     const float* kj = k + (size_t) j * dim;
@@ -6045,7 +6052,7 @@ nc_idx_topk_kernel(const float* __restrict__ score, int n, int k, int32_t* __res
 __global__ void nc_mqa_attend_kernel(const float* __restrict__ q, const float* __restrict__ k,
                                       const float* __restrict__ v, const int32_t* __restrict__ sel,
                                       int n_sel, float* __restrict__ out, int dim, int n_head, int n_kv,
-                                      float scale, int64_t pos) {
+                                      float scale, int64_t pos, bool causal_sel) {
     __shared__ float sh_score;
     const int t = blockIdx.y, h = blockIdx.x;
     const float* qt = q + ((size_t) t * n_head + h) * dim;
@@ -6071,7 +6078,8 @@ __global__ void nc_mqa_attend_kernel(const float* __restrict__ q, const float* _
         // key_idx and valid are block-uniform (they depend on t and j only), so no warp diverges at the
         // syncthreads below and an invalid key (sel entry -1 or past n_kv) is a no-op for the softmax.
         const int key_idx = sel ? sel[(size_t) t * n_sel + j] : j;
-        const bool valid = key_idx >= 0 && key_idx < n_kv;
+        // lot 9: causal_sel also drops a selected position after this token's (a prompt batch's future keys)
+        const bool valid = key_idx >= 0 && key_idx < n_kv && (!causal_sel || key_idx <= p);
         // Warp 0: the score, dot(qt, kj) * scale, lane-strided then warp-summed; 0 when the key is invalid.
         if (threadIdx.x < WARP) {
             float dot = 0.0f;
@@ -6102,12 +6110,13 @@ __global__ void nc_mqa_attend_kernel(const float* __restrict__ q, const float* _
 // Host wrappers.
 
 void nc_idx_score(const float* q, const float* w, const float* k, float* score, int dim, int heads,
-                  int n_kv, int rows, float w_scale, void* stream) {
+                  int n_kv, int rows, float w_scale, void* stream, int64_t pos) {
     if (dim <= 0 || heads <= 0 || heads > 32 || n_kv <= 0 || rows <= 0)
         throw std::invalid_argument("nc_idx_score: positive dim, 1-32 heads, n_kv, rows");
+    if (rows > 65535) throw std::invalid_argument("nc_idx_score: at most 65535 rows a launch");
     nc_idx_score_kernel<<<dim3((unsigned) n_kv, (unsigned) rows), heads * WARP, 0, cs(stream)>>>(q, w, k, score,
                                                                                                   dim, heads, n_kv,
-                                                                                                  w_scale);
+                                                                                                  w_scale, pos);
 }
 
 void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void* stream) {
@@ -6118,7 +6127,7 @@ void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void*
 
 void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t* sel, int n_sel,
                    float* out, int dim, int n_head, int n_kv, float scale, int64_t pos, int rows,
-                   void* stream) {
+                   void* stream, bool causal_sel) {
     if (dim <= 0 || dim > 2048 || n_head <= 0 || n_kv <= 0 || rows <= 0)
         throw std::invalid_argument("nc_mqa_attend: 1-2048 dim, positive heads, n_kv, rows");
     if (sel && (n_sel <= 0 || n_sel > 2048))

@@ -551,9 +551,11 @@ void NemoChonk::alloc_caches() {
     // The indexer's top-k selection scratch: rows_ * idx_topk indices (lot 4).
     if (!iq_sel_) iq_sel_ = (int32_t*) dmalloc((size_t) rows_ * geo_.idx_topk * sizeof(int32_t), "scratch");
     // The indexer's score buffer: rows_ * max_context floats (lot 4), grown if the context exceeds it.
+    // Lot 9: sized in FLOATS - max(16M, max_context) - and not rows_ * max_context (1 GiB at 262,144 positions):
+    // run_mqa() scores a batch in chunks of rows that fit it (and keep a launch short, see there).
     if (!iq_score_) {
-        iq_score_rows_ = std::max<int64_t>(opt_.max_context, 8192);
-        iq_score_ = (float*) dmalloc((size_t) rows_ * iq_score_rows_ * sizeof(float), "the indexer scores");
+        iq_score_rows_ = std::max<int64_t>((int64_t) opt_.max_context, int64_t(16) << 20);
+        iq_score_ = (float*) dmalloc((size_t) iq_score_rows_ * sizeof(float), "the indexer scores");
     }
     // The router's selection (lot 5a): rows_ * n_used ids and weights, persistent across passes.
     if (!r_ids_) r_ids_ = (int32_t*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(int32_t), "scratch");
@@ -792,20 +794,29 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
         // wrong vector (same size, wrong values).  The 4-arg form quantizes iq_norm_ itself.
         lin(B.idx_attn_q_b, iq_norm_, iq_q_, n);
         lin(B.idx_proj, xn_, iq_w_, n, xq_);
-        // The score buffer must hold n * n_kv floats; it was sized for rows_ * max_context in alloc_caches().
-        if ((int64_t) n * n_kv > (int64_t) rows_ * iq_score_rows_)
+        // Lot 9: the scores and the top-k go in chunks of rows.  A chunk's score buffer is `chunk * n_kv` floats at
+        // most iq_score_rows_ (the buffer's capacity in floats, >= max_context so one row always fits), and a
+        // launch scores at most that many (row, key) pairs: at 196K-256K positions a whole 1,024-row batch would be
+        // 268 million blocks in one launch, seconds of a kernel and past Windows' TDR (2 s) - the chunk bounds a
+        // launch to tens of milliseconds.  Row t is the token at pos + t: the scores' causal mask (pos).
+        if (n_kv > iq_score_rows_)
             throw std::runtime_error("nemochonk: the context exceeds the indexer score buffer (" +
-                                     std::to_string(iq_score_rows_) + " rows); raise --ctx-size");
+                                     std::to_string(iq_score_rows_) + " floats); raise --max-context");
+        const int chunk = (int) std::max<int64_t>(1, std::min<int64_t>(std::min<int64_t>(n, 65535), iq_score_rows_ / n_kv));
         const float w_scale = 1.0f / std::sqrt((float) idim * (float) iheads);
-        nc_idx_score(iq_q_, iq_w_, B.idx_k, iq_score_, idim, iheads, n_kv, n, w_scale, st_);
-        nc_idx_topk(iq_score_, n_kv, itopk, iq_sel_, n, st_);
+        for (int c0 = 0; c0 < n; c0 += chunk) {
+            const int m = std::min(chunk, n - c0);
+            nc_idx_score(iq_q_ + (size_t) c0 * iheads * idim, iq_w_ + (size_t) c0 * iheads, B.idx_k, iq_score_, idim,
+                         iheads, n_kv, m, w_scale, st_, pos + c0);
+            nc_idx_topk(iq_score_, n_kv, itopk, iq_sel_ + (size_t) c0 * itopk, m, st_);
+        }
         sel = iq_sel_;
         n_sel = itopk;
     }
 
     // 5. The MQA attention: dense below top_k positions, sparse on the selection past it.
     const float scale = 1.0f / std::sqrt((float) hd);
-    nc_mqa_attend(mq_q_, B.mqa_k, B.mqa_v, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_);
+    nc_mqa_attend(mq_q_, B.mqa_k, B.mqa_v, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_, true);
 
     // 6. The output projection.  Lot 6 fix: mq_out_ (n_head*head_dim floats) is not xn_ — xq_ holds
     // Q8_1(xn_) (n_embd floats), and lin_raw would read w.n_in Q8_1 blocks from it (past the valid data

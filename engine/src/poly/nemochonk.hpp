@@ -298,7 +298,7 @@ private:
     float *iq_w_ = nullptr;                                         ///< the indexer's head weights
     float *iq_score_ = nullptr;                                     ///< the indexer's scores (rows * n_kv)
     int32_t *iq_sel_ = nullptr;                                     ///< the top-k indices (rows * idx_topk)
-    int64_t iq_score_rows_ = 0;                                     ///< the score buffer's row capacity
+    int64_t iq_score_rows_ = 0;                                     ///< the score buffer's capacity in floats (lot 9)
     // the FFN/MoE sublayer's scratch, carved from the core's arena by assign_scratch() (lot 5)
     float *ff_sc_ = nullptr;      ///< the MoE router's shortcut read (rows * n_embd), taken pre-mixer-write
     float *ff_logits_ = nullptr;  ///< the router's logits (rows * n_expert)

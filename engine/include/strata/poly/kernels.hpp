@@ -644,8 +644,10 @@ void nc_hh_step(const float* qm, const float* km, const float* vm, const float* 
 /// the 1/sqrt(dim * heads) the reference applies to the weights).  q: rows * heads * dim (token-major,
 /// head-major); w: rows * heads; k: n_kv * dim (the indexer's cached keys).  score: rows * n_kv.
 /// heads: 1 to 32.
+/// Lot 9: pos >= 0 makes row t the token at position pos + t and scores every key after it -inf (the causal mask
+/// of a prompt batch); pos < 0 (default) scores every key.  At most 65535 rows a launch (grid.y).
 void nc_idx_score(const float* q, const float* w, const float* k, float* score, int dim, int heads,
-                  int n_kv, int rows, float w_scale, void* stream);
+                  int n_kv, int rows, float w_scale, void* stream, int64_t pos = -1);
 /// NemoChonk's top-k selection (lot 4): one token's n scores, the k highest indices, the lower index
 /// first among equals, written sorted by index ascending, -1 past min(n, k).  out: rows * k.  k: 1 to 2048.
 void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void* stream);

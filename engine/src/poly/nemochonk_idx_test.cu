@@ -102,6 +102,43 @@ int test_idx_score(std::mt19937& rng, int dim, int heads, int n_kv, int rows, co
     return ok ? 0 : 1;
 }
 
+// Lot 9: the causal mask.  Row t is the token at position pos + t: the keys after it score -inf, the others as
+// without the mask; a chunk of rows (c0 > 0) is the same rows scored on their own with pos + c0.
+int test_idx_score_causal(std::mt19937& rng, int dim, int heads, int n_kv, int rows, int64_t pos, const char* tag) {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> q((size_t) rows * heads * dim), w((size_t) rows * heads), kk((size_t) n_kv * dim);
+    for (float& x : q) x = nd(rng);
+    for (float& x : w) x = nd(rng);
+    for (float& x : kk) x = nd(rng);
+    const float w_scale = 1.0f / std::sqrt((float) dim * (float) heads);
+    float* dq = up(q); float* dw = up(w); float* dk = up(kk);
+    float* ds = dev<float>((size_t) rows * n_kv);
+    float* du = dev<float>((size_t) rows * n_kv);
+    k::nc_idx_score(dq, dw, dk, ds, dim, heads, n_kv, rows, w_scale, nullptr, pos);        // masked
+    k::nc_idx_score(dq, dw, dk, du, dim, heads, n_kv, rows, w_scale, nullptr);             // unmasked
+    // the rows in two chunks, as run_mqa() does: the same bits
+    const int c1 = rows / 2;
+    float* dc = dev<float>((size_t) rows * n_kv);
+    k::nc_idx_score(dq, dw, dk, dc, dim, heads, n_kv, c1, w_scale, nullptr, pos);
+    k::nc_idx_score(dq + (size_t) c1 * heads * dim, dw + (size_t) c1 * heads, dk, dc + (size_t) c1 * n_kv, dim, heads,
+                    n_kv, rows - c1, w_scale, nullptr, pos + c1);
+    ck(cudaDeviceSynchronize(), "nc_idx_score causal sync");
+    const std::vector<float> m = down(ds, (size_t) rows * n_kv), u = down(du, (size_t) rows * n_kv),
+                             c = down(dc, (size_t) rows * n_kv);
+    for (void* p : {dq, dw, dk, ds, du, dc}) free_dev(p);
+    int bad = 0;
+    for (int t = 0; t < rows; ++t)
+        for (int j = 0; j < n_kv; ++j) {
+            const size_t i = (size_t) t * n_kv + j;
+            const bool future = (int64_t) j > pos + t;
+            if (future ? !(std::isinf(m[i]) && m[i] < 0) : m[i] != u[i]) ++bad;
+            if (c[i] != m[i]) ++bad;
+        }
+    std::fprintf(stderr, "  %-26s dim=%3d heads=%2d n_kv=%5d rows=%3d pos=%4lld: %d wrong %s\n", tag, dim, heads, n_kv,
+                 rows, (long long) pos, bad, bad ? "FAIL" : "OK");
+    return bad ? 1 : 0;
+}
+
 // ---- nc_idx_topk: the k highest scores' indices, lower index first among equals, sorted ascending ----
 
 int test_idx_topk(std::mt19937& rng, int n, int k, int rows, const char* tag) {
@@ -157,7 +194,7 @@ int test_idx_topk(std::mt19937& rng, int n, int k, int rows, const char* tag) {
 // Dense: token t attends j <= pos + t.  Sparse: token t attends the n_sel positions of sel's row t.
 
 int test_mqa(std::mt19937& rng, int dim, int n_head, int n_kv, int rows, int64_t pos, bool sparse, int n_sel,
-             const char* tag) {
+             const char* tag, bool causal = false) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> q((size_t) rows * n_head * dim), kk((size_t) n_kv * dim), vv((size_t) n_kv * dim);
     for (float& x : q) x = nd(rng);
@@ -196,7 +233,7 @@ int test_mqa(std::mt19937& rng, int dim, int n_head, int n_kv, int rows, int64_t
             int valid = 0;
             for (int j = 0; j < n_keys; ++j) {
                 const int key_idx = sparse ? sel[(size_t) t * n_sel + j] : j;
-                if (key_idx < 0 || key_idx >= n_kv) { scores[(size_t) j] = -INFINITY; continue; }
+                if (key_idx < 0 || key_idx >= n_kv || (causal && key_idx > p)) { scores[(size_t) j] = -INFINITY; continue; }
                 double dot = 0.0;
                 for (int i = 0; i < dim; ++i) dot += qt[i] * (double) kk[(size_t) key_idx * dim + i];
                 scores[(size_t) j] = dot * (double) scale;
@@ -221,7 +258,7 @@ int test_mqa(std::mt19937& rng, int dim, int n_head, int n_kv, int rows, int64_t
     float* dq = up(q); float* dk = up(kk); float* dv = up(vv);
     int32_t* dsel = sparse ? up(sel) : nullptr;
     float* dout = dev<float>((size_t) rows * n_head * dim);
-    k::nc_mqa_attend(dq, dk, dv, dsel, sparse ? n_sel : 0, dout, dim, n_head, n_kv, scale, pos, rows, nullptr);
+    k::nc_mqa_attend(dq, dk, dv, dsel, sparse ? n_sel : 0, dout, dim, n_head, n_kv, scale, pos, rows, nullptr, causal);
     ck(cudaDeviceSynchronize(), "nc_mqa_attend sync");
     const std::vector<float> gpu = down(dout, (size_t) rows * n_head * dim);
     for (void* p : {dq, dk, dv, dout}) free_dev(p);
@@ -257,6 +294,9 @@ int main() {
     fails += test_idx_score(rng, 128, 4, 4096, 2, "real 128x4 long");
     // a small geometry
     for (int rows : {1, 5}) fails += test_idx_score(rng, 64, 2, 128, rows, "small 64x2");
+    // lot 9: the causal mask (a batch of rows at pos .. pos + rows - 1 over n_kv = pos + rows keys) and chunking
+    fails += test_idx_score_causal(rng, 128, 4, 300, 12, 288, "causal batch tail");
+    fails += test_idx_score_causal(rng, 128, 4, 300, 7, 100, "causal mid");
 
     // ---- nc_idx_topk ----
     std::fprintf(stderr, "nc_idx_topk:\n");
@@ -279,6 +319,8 @@ int main() {
     // a small geometry
     for (int rows : {1, 5}) fails += test_mqa(rng, 64, 4, 128, rows, 0, false, 0, "small 64x4 dense");
     fails += test_mqa(rng, 64, 4, 256, 3, 50, true, 32, "small 64x4 sparse");
+    // lot 9: a selection holding keys after the token's own (a prompt batch's future keys) is skipped with causal_sel
+    fails += test_mqa(rng, 256, 16, 512, 3, 100, true, 128, "real sparse causal", true);
 
     if (fails) {
         std::fprintf(stderr, "poly_nemochonk_idx_test: %d FAILURES\n", fails);
