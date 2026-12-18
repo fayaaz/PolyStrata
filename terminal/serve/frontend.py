@@ -2262,12 +2262,16 @@ class OutputParser:
         # is opened by the prompt and ends with </think>.  `opened`: this prompt ended on Gemma's opening (its
         # template writes it after a tool's answer), so the reply starts inside the reasoning.  GLM's calls come
         # with <think> either way: GLM's template opens it in the prompt (`opened`), Flint writes it itself.
+        # NemoChonk (Mistral 5 Nano, serve/nemochonk_dialect.py) writes [THINK] and [/THINK], both control tokens, and
+        # opens the reasoning itself like Gemma: the reply may start with [THINK], and otherwise it is the answer.
         self.think_open, self.think_end = ("<|channel>thought\n", "<channel|>") if call_format == "gemma" \
-            else ("<think>", THINK_END) if call_format == "glm" else ("", THINK_END)
+            else ("<think>", THINK_END) if call_format == "glm" else ("[THINK]", "[/THINK]") if call_format == "mistral" \
+            else ("", THINK_END)
         # #537 tells a quoted </think> by the line break the end has after it.  GLM's, Gemma's and Qwen4's compact
         # answers follow their end tag at once ('say "Paris."</think>Paris', '"yes"</think>"yes"'), so there every
         # end tag ends the reasoning (Qwen4 also emits </think> as a control token).
         self.compact_think = compact_think
+        self._square_tags = call_format == "mistral"
         self.quotes_end = call_format == "function" and not compact_think
         # the reply may still start with think_open.  Asked not to think, Gemma can still open with a thought
         # (an empty one, after a tool's answer): it is read either way
@@ -3094,7 +3098,8 @@ class OutputParser:
         return bool(self.line)
 
     def feed(self, delta: str) -> list[Event]:
-        if not self._held and not self.buf and delta and "<" not in delta:
+        # (the fast path is for a delta with no tag in it: every tag starts with `<`, but NemoChonk's [THINK] and [/THINK] with `[`)
+        if not self._held and not self.buf and delta and "<" not in delta and not (self._square_tags and "[" in delta):
             st = self.state
             if st == "reasoning" and not self.pending:
                 self._think_lead = False

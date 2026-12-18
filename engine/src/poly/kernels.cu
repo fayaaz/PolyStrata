@@ -5890,7 +5890,8 @@ __global__ void nc_hh_out_kernel(const float* __restrict__ out, const float* __r
 void nc_hh_step(const float* qm, const float* km, const float* vm, const float* alpha, const float* beta,
                 const float* dt, const float* a, const float* gate, const float* o_norm, float* qkv,
                 float* decay, float* share, float* s, float* out, float* gated, int d, int v, int h, int r,
-                int rows, float l2_eps, float rms_eps, float decay_min, void* stream) {
+                int rows, float l2_eps, float rms_eps, float decay_min, void* stream, float* snap, size_t stride,
+                unsigned snaps) {
     if (d % WARP != 0 || d > 256) throw std::invalid_argument("nc_hh_step: a head of 32 to 256 values, in 32s");
     if (v % WARP != 0 || v > d) throw std::invalid_argument("nc_hh_step: a value head of 32 to d values, in 32s");
     if (r < 1 || rows < 1 || h < 1) throw std::invalid_argument("nc_hh_step: positive rows, steps and heads");
@@ -5899,14 +5900,15 @@ void nc_hh_step(const float* qm, const float* km, const float* vm, const float* 
     nc_hh_expand_kernel<<<op_rows, 256, 0, cs(stream)>>>(qm, km, vm, alpha, beta, dt, a, qkv, decay, share, d, v,
                                                           h, r, decay_min);
     gdn_norm_kernel<<<op_rows * h, d, 0, cs(stream)>>>(qkv, d, h, row_n, l2_eps);
+    const unsigned sn = snap ? snaps : 0u;   // lot 8: the state after the op rows of `snaps` goes to snap
     const int columns = std::min(d, 1024 / WARP);
     const int blocks = h * ((d + columns - 1) / columns), threads = columns * WARP;
     switch (d / WARP) {
-    case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
-    case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
-    case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
-    case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0); break;
-    default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, nullptr, 0, 0);
+    case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, snap, stride, sn); break;
+    case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, snap, stride, sn); break;
+    case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, snap, stride, sn); break;
+    case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, snap, stride, sn); break;
+    default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, d, h, h, op_rows, snap, stride, sn);
     }
     nc_hh_out_kernel<<<rows * h, v, 0, cs(stream)>>>(out, gate, o_norm, gated, d, v, h, r, rms_eps);
 }

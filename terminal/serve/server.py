@@ -373,6 +373,7 @@ from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
+from serve import nemochonk_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -487,7 +488,8 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "glm": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
                 "dsml": ("<｜User｜>", "<｜Assistant｜>"), "lfm2": ("<|im_start|>",),
-                "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>")}
+                "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>"),
+                "mistral": ("[/INST]",)}   # NemoChonk (Mistral 5 Nano, serve/nemochonk_dialect.py): the reply starts after [/INST]
 # A model whose turns are not its call format's: Laguna writes GLM's calls, and of its turn tags only <assistant> is
 # one token (<system>, <user> and <tool_response> are text)
 TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",)}
@@ -5305,7 +5307,7 @@ class Service:
         self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
         self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
-            "inkling" if pre == "inkling2" else "function"
+            "inkling" if pre == "inkling2" else "mistral" if nemochonk_dialect.is_nemochonk(pre) else "function"
         self.text_open_ids = []
         if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
             self.parser_cls = InklingOutputParser
@@ -5316,7 +5318,7 @@ class Service:
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
         # look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
-        self.openai_tools = self.call_format in ("gemma", "dsml") or pre == "laguna"
+        self.openai_tools = self.call_format in ("gemma", "dsml", "mistral") or pre == "laguna"
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
@@ -6072,6 +6074,10 @@ class Service:
         for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
             if value is None:                            # a null does not hide the other names
                 value = req.get(alias)
+        if value is None and self.call_format == "mistral" and not self.reasoning_budget_configured:
+            # NemoChonk: the level the request asks for (else the config's, else low) has a budget of its own
+            # (serve/nemochonk_dialect.py EFFORT_BUDGET: low 512, high 2048, max none)
+            return nemochonk_dialect.budget_for_effort(req.get("reasoning_effort"), self.effort_default())
         return budget_tokens(self.reasoning_budget_tokens if value is None else value)
 
     def _release_orphan_encoder(self) -> bool:
@@ -7070,6 +7076,11 @@ class Service:
             raise ValueError("No messages provided.")
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
+        if self.call_format == "mistral":              # NemoChonk's template reads reasoning_effort low | high | max (serve/nemochonk_dialect.py)
+            if self.openai_tools and tools:
+                tools = [{"type": "function", "function": t} for t in tools]
+            return self.template.render(messages, tools=tools,
+                                        **nemochonk_dialect.template_kwargs(kwargs, self.template_tokens, self.effort_default()))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's

@@ -558,11 +558,10 @@ void NemoChonk::alloc_caches() {
     // The router's selection (lot 5a): rows_ * n_used ids and weights, persistent across passes.
     if (!r_ids_) r_ids_ = (int32_t*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(int32_t), "scratch");
     if (!r_w_) r_w_ = (float*) dmalloc((size_t) rows_ * geo_.n_used * sizeof(float), "scratch");
-    // Lot 7: the draft's own logits buffer.  The shared logits_ scratch is carved exact-fit (fbuf rounds to
-    // 64 floats); the draft's full-vocab lin() at n_out = n_vocab_ = 262144 needs tile headroom beyond the
-    // exact fit — writing 262144 floats through the shared logits_ corrupted the adjacent scratch and
-    // changed the trunk's subsequent output (measured: tokens diverged from the --no-draft run at position
-    // 2).  A dedicated dmalloc'd buffer with 4096 floats of padding avoids the overlap.
+    // Lot 7: the draft's own logits buffer, apart from the shared logits_ scratch the window's verification
+    // reads.  (Lot 7 believed the shared buffer was too tight for a full-vocabulary product and that this
+    // buffer cured a divergence; lot 8 found that divergence was the missing state snapshots, so the buffer is
+    // isolation, not a fix - the padding is kept, harmless: 1 MiB.)
     if (draft_ && !d_logits_)
         d_logits_ = (float*) dmalloc(((size_t) n_vocab_ + 4096) * sizeof(float), "the draft's logits");
     // The CPU experts' pinned bounce buffers (lot 5b): the latent rows and the router's selection down,
@@ -665,7 +664,7 @@ void NemoChonk::assign_scratch() {
 // The recurrent block's mixer on xn_ (the HC read, normed): the projections, the short conv over each
 // projection's channels (the conv state and weight slices follow the reference's q|k|v concat order), the
 // r-step Householder recurrence and its epilogue, then the output projection — leaving the mixer's output in
-// ao_.  Single sequence only: step()'s multi-sequence rows and the window's state snapshots are lot 6.
+// ao_.  Single sequence only: step()'s multi-sequence rows are lot 6; the window's state snapshots are lot 8.
 void NemoChonk::run_householder(Block& B, int il, int n) {
     const int d = geo_.state, h = geo_.n_group, r = geo_.r, v = geo_.inner / h;
     const int cq = h * d, ck = r * h * d, cv = r * h * v;   // the q, k, v channel counts of the concat
@@ -693,12 +692,30 @@ void NemoChonk::run_householder(Block& B, int il, int n) {
         std::snprintf(tag, sizeof tag, "poly_projg_L%d", il);
         dump_dev(tag, hh_gate_, (size_t) n * (size_t) h * (size_t) v);
     }
+    // Lot 8: the window's state snapshots.  A window (a token and its guesses) puts every token through the
+    // recurrent state; when a guess is wrong keep() puts back the state as it was after the last right token
+    // (snap_, taken by the core's snap_tokens()), which only exists if the mixer writes it.  Lot 7 did not:
+    // the first rejected guess restored a stale snapshot and the trunk's output diverged from the no-draft run
+    // (the bug first attributed to n_out = 262144 — a full-vocabulary draft is merely wrong more often).  The
+    // conv's three slices and the Householder state write their own parts of each snapshot (the block's offset
+    // in state_), the state after every token of snap_bits_ (the state's op rows: token t's last sub-step).
+    const bool snap_on = snap_bits_ != 0 && snap_at_ != nullptr;
+    if (snap_on && n * geo_.r > 32)
+        throw std::runtime_error("nemochonk: a window's state snapshots cover 32 op rows (tokens * r); use a smaller window");
+    float* snap_past = snap_on ? snap_at_ + (B.past - state_) : nullptr;
+    float* snap_s = snap_on ? snap_at_ + (B.s - state_) : nullptr;
+    unsigned snap_rows = 0;   // the op rows after which the Householder state is saved
+    if (snap_on)
+        for (int t = 0; t < n; ++t)
+            if (snap_bits_ >> t & 1u) snap_rows |= 1u << (t * geo_.r + geo_.r - 1);
     const float* w = fp(B.ssm_conv1d);
-    conv4_silu(hh_qp_, B.past, w, hh_qm_, cq, n, st_);
+    const unsigned conv_snaps = snap_on ? snap_bits_ : 0u;
+    conv4_silu(hh_qp_, B.past, w, hh_qm_, cq, n, st_, snap_past, rec_n_, conv_snaps);
     conv4_silu(hh_kp_, B.past + (size_t) cq * (geo_.conv_k - 1), w + (size_t) cq * geo_.conv_k, hh_km_, ck, n,
-               st_);
+               st_, snap_on ? snap_past + (size_t) cq * (geo_.conv_k - 1) : nullptr, rec_n_, conv_snaps);
     conv4_silu(hh_vp_, B.past + (size_t) (cq + ck) * (geo_.conv_k - 1), w + (size_t) (cq + ck) * geo_.conv_k,
-               hh_vm_, cv, n, st_);
+               hh_vm_, cv, n, st_, snap_on ? snap_past + (size_t) (cq + ck) * (geo_.conv_k - 1) : nullptr, rec_n_,
+               conv_snaps);
     // Lot 6: the conv outputs (compared against a NumPy conv over the reference's "conv_input" node).
     {
         char tag[32];
@@ -711,7 +728,7 @@ void NemoChonk::run_householder(Block& B, int il, int n) {
     }
     nc_hh_step(hh_qm_, hh_km_, hh_vm_, hh_alpha_, hh_beta_, fp(B.ssm_dt), fp(B.ssm_a), hh_gate_, fp(B.ssm_norm),
                hh_qkv_, hh_decay_, hh_share_, B.s, hh_out_, hh_gated_, d, v, h, r, n, 1e-6f, rms_eps_,
-               geo_.decay_min, st_);
+               geo_.decay_min, st_, snap_s, rec_n_, snap_rows);
     // Lot 6: the recurrence's raw output (all r sub-steps, [row][head][j]) and the epilogue's output,
     // before the output projection (compared against the reference's "attn_output" node and a NumPy
     // epilogue).  The recurrent state and the conv state are dumped for block 0 only (1.5 MB a dump).
@@ -1398,10 +1415,8 @@ void NemoChonk::draft_rows(const int32_t* tokens, int first, int n) {
 //   logits  = output(own)                                                    (-> d_logits_)
 // The core's draft_step cannot be reused: its moe_router/moe_shared/moe calls are the core's L.moe-gated
 // hooks, which this architecture keeps false (the whole sublayer runs through this class's own wiring).
-// The logits go to d_logits_ (this class's own buffer), not the shared logits_ scratch: the full-vocab
-// lin() at n_out = n_vocab_ needs tile headroom the exact-fit shared buffer does not have (measured at lot
-// 7: writing through logits_ corrupted the adjacent scratch and changed the trunk's output).  pick_guess()
-// reads the guess from d_logits_.
+// The logits go to d_logits_ (this class's own buffer), not the shared logits_ scratch (isolation, see
+// alloc_caches).  pick_guess() reads the guess from d_logits_.
 void NemoChonk::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
@@ -1430,14 +1445,10 @@ void NemoChonk::draft_step(int32_t token, int i) {
     axpy(ao_, 1.f, xn_, n_embd_, true, st_);
     // 8. own = RMSNorm(out, nextn.shared_head_norm) -> hn_ + n_embd_.
     rms_norm(xn_, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
-    // 9. The guess's logits from the shared output matrix, into this class's own buffer.
-    //    n_out is draft_rows() (the getter): guess_vocab() limits it to the common vocabulary.  The
-    //    full-vocab product (n_out = n_vocab_ = 262144) corrupted the trunk's subsequent output in lot-7
-    //    testing — tokens diverged from the --no-draft run from position 2 on, while n_out = 131072 kept
-    //    the parity exact (measured on the deterministic 1-token prompt, 8 generated tokens, identical
-    //    output both ways).  Root cause not isolated (the product only reads output_ and own, writes
-    //    d_logits_); the vocabulary limit is also the standard draft optimization — the block only needs
-    //    to propose likely tokens.  NC_DRAFT_VOCAB overrides the count, 0 restores the full vocabulary.
+    // 9. The guess's logits from the shared output matrix, into this class's own buffer.  n_out is
+    //    draft_rows() (the getter): the whole vocabulary by default (guess_vocab() = 0, lot 8), NC_DRAFT_VOCAB=N
+    //    limits it.  Lot 7 limited it to 131072 to hide a divergence blamed on n_out = 262144; the cause was
+    //    the recurrent mixer's missing window snapshots (see run_householder).
     Dev head = output_;
     head.n_out = draft_rows();
     lin(head, own, d_logits_, 1);

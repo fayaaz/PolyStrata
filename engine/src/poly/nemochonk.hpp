@@ -146,13 +146,13 @@ protected:
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
-    // lot 7: the draft picks from the vocabulary's first rows only.  The full-vocab output product
-    // (n_out = 262144) through the shared output matrix corrupted the trunk's subsequent output in
-    // testing (tokens diverged from the --no-draft run); limiting the draft's rows to the common
-    // vocabulary keeps the product small and the parity exact.  NC_DRAFT_VOCAB overrides the count.
+    // lot 8: the draft picks from the whole vocabulary (guess_vocab() = 0).  Lot 7 limited it to 131072 rows to
+    // hide a parity bug it had blamed on the full-vocabulary output product (n_out = 262144); the cause was the
+    // recurrent mixer not writing the window's state snapshots (run_householder), so any REJECTED guess spoiled
+    // the trunk's state - a full vocabulary only has more of them.  NC_DRAFT_VOCAB=N still limits the rows.
     int guess_vocab() const override {
         const char* v = std::getenv("NC_DRAFT_VOCAB");
-        return v && *v ? std::atoi(v) : 131072;
+        return v && *v ? std::atoi(v) : 0;
     }
 
 private:

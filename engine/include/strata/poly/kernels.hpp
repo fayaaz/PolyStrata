@@ -634,7 +634,11 @@ void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* d
 void nc_hh_step(const float* qm, const float* km, const float* vm, const float* alpha, const float* beta,
                 const float* dt, const float* a, const float* gate, const float* o_norm, float* qkv,
                 float* decay, float* share, float* s, float* out, float* gated, int d, int v, int h, int r,
-                int rows, float l2_eps, float rms_eps, float decay_min, void* stream);
+                int rows, float l2_eps, float rms_eps, float decay_min, void* stream,
+                float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+/// (lot 8) snap, stride, snaps: the window's state snapshots, as gdn_step's: `snaps` is a bit mask over the OP rows
+/// (token * r + step), and the state as it is after an op row of it goes to snap + popcount(snaps below the row) *
+/// stride.  A caller that wants the state after TOKEN t sets bit t * r + r - 1 (the token's last sub-step).
 /// NemoChonk's lightning indexer scores (lot 4 of its port): score[t][j] = sum_h max(0, q[t][h] . k[j]) *
 /// w[t][h] * w_scale for j < n_kv, the reference's ggml_lightning_indexer (build_indexer_mask; w_scale is
 /// the 1/sqrt(dim * heads) the reference applies to the weights).  q: rows * heads * dim (token-major,
