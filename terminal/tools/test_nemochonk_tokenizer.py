@@ -6,7 +6,7 @@
   words cut where their capitals end, a letter that is not a lowercase ASCII one on the capitals' side;
 * the ids against llama.cpp's own (tests/data/nemochonk/tekken_golden.json: 82 FR/EN/CJK/emoji/code/digit cases,
   with and without special-token parsing, written by llama-tokenize.exe on the NemoChonk GGUF): no difference is
-  accepted.  Skipped without the GGUF ($NEMOCHONK_GGUF, else C:\\Users\\hlfng\\IA\\models\\NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf).
+  accepted.  Skipped without the GGUF (set $NEMOCHONK_GGUF to the path of NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf).
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import strata_tokenizer as ST  # noqa: E402
 
 GOLDEN = ROOT / "tests" / "data" / "nemochonk" / "tekken_golden.json"
-GGUF = Path(os.environ.get("NEMOCHONK_GGUF") or r"C:\Users\hlfng\IA\models\NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf")
+GGUF = Path(os.environ.get("NEMOCHONK_GGUF") or "NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf")
 
 
 def pieces(text: str) -> list[str]:
