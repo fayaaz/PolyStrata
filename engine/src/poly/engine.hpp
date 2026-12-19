@@ -340,6 +340,9 @@ struct Dev {
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
 struct Layer {
     bool moe = false;
+    /// It has routed experts in the expert cache (slot): also where an architecture runs them in layer_head()
+    /// and clears moe so the base dispatcher does not run them a second time (NemoChonk).
+    bool moe_cache = false;
     bool mmq = false;
     /// NemoChonk-style ungated routed experts: ffn_up_exps + ffn_down_exps only, squared-ReLU activation.
     bool ungated = false;
@@ -416,7 +419,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 38;
+constexpr uint32_t kPolyEngineAbiRev = 39;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;

@@ -33,6 +33,7 @@ public:
         cached_ = 2;
         layers_.resize(1);
         layers_[0].moe = true;
+        layers_[0].moe_cache = true;
         layers_[0].slot.assign(8, nullptr);
         dummy_vram_.assign(2, 1);
         layers_[0].slot[0] = &dummy_vram_[0];
@@ -179,6 +180,7 @@ public:
         cached_ = 0;
         for (Layer& L : layers_) {
             L.moe = true;
+            L.moe_cache = true;
             L.slot.assign((size_t) kRingExperts, nullptr);
             L.gu_bytes = gu_bytes;
             L.u_bytes = gu_bytes;

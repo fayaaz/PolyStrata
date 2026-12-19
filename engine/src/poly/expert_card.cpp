@@ -218,7 +218,7 @@ void Engine::fill_expert_card() {
     size_t lacked = 0;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         Layer& L = layers_[(size_t) il];
-        if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
+        if (!L.moe_cache || !kernels::native_mmvq_supported((int) L.gu_type) ||
             !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))
             continue;
         // a slot as fill_expert_cache() sizes it: whole blocks of each type, 16-byte aligned, and the zero tail
@@ -241,7 +241,7 @@ void Engine::fill_expert_card() {
     for (const Cand& c : cands) ecard_->put(layers_[(size_t) c.il], c.il, c.e, c.bytes);   // a smaller one may still fit
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
-        if (L.moe && (!L.h_s_gate.empty() || !L.h_s_up.empty())) ecard_->scales(il, L.h_s_gate, L.h_s_up);
+        if (L.moe_cache && (!L.h_s_gate.empty() || !L.h_s_up.empty())) ecard_->scales(il, L.h_s_gate, L.h_s_up);
     }
     std::fprintf(stderr,
                  "strata-poly: --expert-gpu %d: %d of the %zu routed experts the first card does not hold are on it "
