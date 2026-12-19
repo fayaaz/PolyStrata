@@ -5957,6 +5957,68 @@ __global__ void nc_idx_score_kernel(const float* __restrict__ q, const float* __
     }
 }
 
+// Worker 2: the same FP32 score in tiles, opt-in through NC_IDX_TILE=1 for the real 128-value, four-head geometry.
+// A block stages 32 keys for eight tokens.  Each lane keeps its four query values in registers and visits the keys
+// in the same order as nc_idx_score_kernel; warp_sum and the final head sum are unchanged, so every score has the
+// scalar kernel's bits, including the causal -inf.  Other geometries keep the scalar launch.
+constexpr int NC_IDX_TILE_KEYS = 32, NC_IDX_TILE_ROWS = 8, NC_IDX_TILE_DIM = 128, NC_IDX_TILE_HEADS = 4;
+__global__ void __launch_bounds__(NC_IDX_TILE_HEADS * WARP)
+nc_idx_score_tiled_kernel(const float* __restrict__ q, const float* __restrict__ w,
+                          const float* __restrict__ k, float* __restrict__ score, int n_kv, float w_scale,
+                          int64_t pos, int rows) {
+    __shared__ float tile_k[NC_IDX_TILE_KEYS * NC_IDX_TILE_DIM];
+    __shared__ float part[NC_IDX_TILE_HEADS][NC_IDX_TILE_ROWS][NC_IDX_TILE_KEYS];
+    constexpr int threads = NC_IDX_TILE_HEADS * WARP;
+    const int j0 = int(blockIdx.x) * NC_IDX_TILE_KEYS, t0 = int(blockIdx.y) * NC_IDX_TILE_ROWS;
+    const int last_t = min(t0 + NC_IDX_TILE_ROWS - 1, rows - 1);
+    if (pos >= 0 && (int64_t) j0 > pos + last_t) {   // no key in this tile is visible to any of its tokens
+        for (int x = threadIdx.x; x < NC_IDX_TILE_ROWS * NC_IDX_TILE_KEYS; x += threads) {
+            const int t = t0 + x / NC_IDX_TILE_KEYS, j = j0 + x % NC_IDX_TILE_KEYS;
+            if (t < rows && j < n_kv) score[(size_t) t * n_kv + j] = -INFINITY;
+        }
+        return;
+    }
+    for (int x = threadIdx.x; x < NC_IDX_TILE_KEYS * NC_IDX_TILE_DIM; x += threads) {
+        const int j = x / NC_IDX_TILE_DIM, i = x % NC_IDX_TILE_DIM, gj = j0 + j;
+        tile_k[x] = gj < n_kv ? k[(size_t) gj * NC_IDX_TILE_DIM + i] : 0.0f;
+    }
+    __syncthreads();
+
+    const int h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int tt = 0; tt < NC_IDX_TILE_ROWS; ++tt) {
+        const int t = t0 + tt;
+        if (t >= rows) continue;
+        const float* qh = q + ((size_t) t * NC_IDX_TILE_HEADS + h) * NC_IDX_TILE_DIM;
+        float qv[NC_IDX_TILE_DIM / WARP];
+#pragma unroll
+        for (int u = 0; u < NC_IDX_TILE_DIM / WARP; ++u) qv[u] = qh[lane + u * WARP];
+        for (int jj = 0; jj < NC_IDX_TILE_KEYS; ++jj) {
+            const int j = j0 + jj;
+            if (j >= n_kv) break;
+            if (pos >= 0 && (int64_t) j > pos + t) continue;
+            float acc = 0.0f;
+#pragma unroll
+            for (int u = 0; u < NC_IDX_TILE_DIM / WARP; ++u)
+                acc += qv[u] * tile_k[jj * NC_IDX_TILE_DIM + lane + u * WARP];
+            acc = warp_sum(acc);
+            if (lane == 0)
+                part[h][tt][jj] = fmaxf(acc, 0.0f) * w[(size_t) t * NC_IDX_TILE_HEADS + h] * w_scale;
+        }
+    }
+    __syncthreads();
+    for (int x = threadIdx.x; x < NC_IDX_TILE_ROWS * NC_IDX_TILE_KEYS; x += threads) {
+        const int tt = x / NC_IDX_TILE_KEYS, jj = x % NC_IDX_TILE_KEYS;
+        const int t = t0 + tt, j = j0 + jj;
+        if (t >= rows || j >= n_kv) continue;
+        float s = -INFINITY;
+        if (pos < 0 || (int64_t) j <= pos + t) {
+            s = 0.0f;
+            for (int i = 0; i < NC_IDX_TILE_HEADS; ++i) s += part[i][tt][jj];
+        }
+        score[(size_t) t * n_kv + j] = s;
+    }
+}
+
 // Top-k selection over one token's n scores: the k highest, the lower index first among equals, written
 // sorted by index ascending, -1 past the count (min(n, k) entries).  One block of 1024 threads a token.
 // The cut (the k-th highest key) comes a byte at a time over idx_key's order-preserving map, as
@@ -6114,6 +6176,13 @@ void nc_idx_score(const float* q, const float* w, const float* k, float* score, 
     if (dim <= 0 || heads <= 0 || heads > 32 || n_kv <= 0 || rows <= 0)
         throw std::invalid_argument("nc_idx_score: positive dim, 1-32 heads, n_kv, rows");
     if (rows > 65535) throw std::invalid_argument("nc_idx_score: at most 65535 rows a launch");
+    const char* const tiled = std::getenv("NC_IDX_TILE");
+    if (dim == NC_IDX_TILE_DIM && heads == NC_IDX_TILE_HEADS && tiled && *tiled == '1') {
+        nc_idx_score_tiled_kernel<<<dim3((unsigned) (n_kv + NC_IDX_TILE_KEYS - 1) / NC_IDX_TILE_KEYS,
+                                        (unsigned) (rows + NC_IDX_TILE_ROWS - 1) / NC_IDX_TILE_ROWS),
+                                   NC_IDX_TILE_HEADS * WARP, 0, cs(stream)>>>(q, w, k, score, n_kv, w_scale, pos, rows);
+        return;
+    }
     nc_idx_score_kernel<<<dim3((unsigned) n_kv, (unsigned) rows), heads * WARP, 0, cs(stream)>>>(q, w, k, score,
                                                                                                   dim, heads, n_kv,
                                                                                                   w_scale, pos);

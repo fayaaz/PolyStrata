@@ -646,6 +646,9 @@ void nc_hh_step(const float* qm, const float* km, const float* vm, const float* 
 /// heads: 1 to 32.
 /// Lot 9: pos >= 0 makes row t the token at position pos + t and scores every key after it -inf (the causal mask
 /// of a prompt batch); pos < 0 (default) scores every key.  At most 65535 rows a launch (grid.y).
+/// Worker 2: NC_IDX_TILE=1 selects an FP32 8-token by 32-key tiled path for dim 128 and four heads.  It preserves
+/// the scalar kernel's accumulation and reduction order bit for bit.  Unset/0 and every other geometry use the
+/// scalar kernel.
 void nc_idx_score(const float* q, const float* w, const float* k, float* score, int dim, int heads,
                   int n_kv, int rows, float w_scale, void* stream, int64_t pos = -1);
 /// NemoChonk's top-k selection (lot 4): one token's n scores, the k highest indices, the lower index

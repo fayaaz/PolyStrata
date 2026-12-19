@@ -139,6 +139,43 @@ int test_idx_score_causal(std::mt19937& rng, int dim, int heads, int n_kv, int r
     return bad ? 1 : 0;
 }
 
+void set_idx_tile(bool on) {
+#ifdef _WIN32
+    _putenv_s("NC_IDX_TILE", on ? "1" : "0");
+#else
+    setenv("NC_IDX_TILE", on ? "1" : "0", 1);
+#endif
+}
+
+// The opt-in tile must not merely be close to the scalar FP32 kernel: every output bit, including causal -inf and
+// signed zero, is compared.  Tail tiles and a causal batch exercise the bounds and the mask.
+int test_idx_score_tiled(std::mt19937& rng, int n_kv, int rows, int64_t pos, const char* tag) {
+    constexpr int dim = 128, heads = 4;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> q((size_t) rows * heads * dim), w((size_t) rows * heads), kk((size_t) n_kv * dim);
+    for (float& x : q) x = nd(rng);
+    for (float& x : w) x = nd(rng);
+    for (float& x : kk) x = nd(rng);
+    const float w_scale = 1.0f / std::sqrt((float) dim * (float) heads);
+    float* dq = up(q); float* dw = up(w); float* dk = up(kk);
+    float* ds = dev<float>((size_t) rows * n_kv);
+    float* dt = dev<float>((size_t) rows * n_kv);
+    set_idx_tile(false);
+    k::nc_idx_score(dq, dw, dk, ds, dim, heads, n_kv, rows, w_scale, nullptr, pos);
+    set_idx_tile(true);
+    k::nc_idx_score(dq, dw, dk, dt, dim, heads, n_kv, rows, w_scale, nullptr, pos);
+    ck(cudaDeviceSynchronize(), "nc_idx_score tiled sync");
+    set_idx_tile(false);
+    const std::vector<float> scalar = down(ds, (size_t) rows * n_kv), tiled = down(dt, (size_t) rows * n_kv);
+    for (void* p : {dq, dw, dk, ds, dt}) free_dev(p);
+    int bad = 0;
+    for (size_t i = 0; i < scalar.size(); ++i)
+        if (std::memcmp(&scalar[i], &tiled[i], sizeof(float)) != 0) ++bad;
+    std::fprintf(stderr, "  %-26s n_kv=%5d rows=%3d pos=%4lld: %d bit differences %s\n", tag, n_kv, rows,
+                 (long long) pos, bad, bad ? "FAIL" : "OK");
+    return bad ? 1 : 0;
+}
+
 // ---- nc_idx_topk: the k highest scores' indices, lower index first among equals, sorted ascending ----
 
 int test_idx_topk(std::mt19937& rng, int n, int k, int rows, const char* tag) {
@@ -188,6 +225,41 @@ int test_idx_topk(std::mt19937& rng, int n, int k, int rows, const char* tag) {
     std::fprintf(stderr, "  %-26s n=%5d k=%4d rows=%3d: %s\n", tag, n, k, rows,
                  ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
+}
+
+// ---- idx_select: the shared-memory limit at 2048 chosen pools (the GLM 5.3 Flash indexer) ----
+
+int test_idx_select_shared() {
+    constexpr int n_top = 2048, kpool = 2, n_pool = n_top;
+    constexpr int64_t pos = n_pool * kpool - 1;
+    constexpr int sel_stride = n_top * kpool + kpool;
+    std::mt19937 rng(20261219);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> score(n_pool);
+    for (float& x : score) x = nd(rng);
+    for (int j = 1; j < n_pool; j += 97) score[j] = score[j - 1];
+    std::vector<int32_t> order(n_pool);
+    for (int j = 0; j < n_pool; ++j) order[j] = j;
+    std::partial_sort(order.begin(), order.begin() + n_top, order.end(), [&](int32_t a, int32_t b) {
+        if (score[a] != score[b]) return score[a] > score[b];
+        return a < b;
+    });
+
+    float* ds = up(score);
+    int32_t* dout = dev<int32_t>(sel_stride);
+    k::idx_select(ds, n_pool, dout, sel_stride, n_top, kpool, pos, 1, nullptr);
+    ck(cudaGetLastError(), "idx_select k2048 launch");
+    ck(cudaDeviceSynchronize(), "idx_select k2048 sync");
+    const std::vector<int32_t> gpu = down(dout, sel_stride);
+    free_dev(ds); free_dev(dout);
+    int bad = 0;
+    for (int rank = 0; rank < n_top; ++rank)
+        for (int j = 0; j < kpool; ++j)
+            if (gpu[rank * kpool + j] != order[rank] * kpool + j) ++bad;
+    std::fprintf(stderr, "  %-26s n_top=%d kpool=%d shared=%d bytes: %d wrong %s\n", "idx_select shared", n_top,
+                 kpool, 2 * n_top * 4 + 32 * 256 * 4 + 32 * 4 + 2 * 4, bad,
+                 bad ? "FAIL" : "OK");
+    return bad ? 1 : 0;
 }
 
 // ---- nc_mqa_attend: out[t][h] = sum_j softmax_j(q[t][h] . k[j] * scale) * v[j] ----
@@ -297,6 +369,10 @@ int main() {
     // lot 9: the causal mask (a batch of rows at pos .. pos + rows - 1 over n_kv = pos + rows keys) and chunking
     fails += test_idx_score_causal(rng, 128, 4, 300, 12, 288, "causal batch tail");
     fails += test_idx_score_causal(rng, 128, 4, 300, 7, 100, "causal mid");
+    fails += test_idx_score_tiled(rng, 256, 16, -1, "tiled full tiles");
+    fails += test_idx_score_tiled(rng, 300, 12, 288, "tiled causal tail");
+    fails += test_idx_score_tiled(rng, 259, 11, 100, "tiled causal mid");
+    fails += test_idx_score_tiled(rng, 37, 3, -1, "tiled small tails");
 
     // ---- nc_idx_topk ----
     std::fprintf(stderr, "nc_idx_topk:\n");
@@ -307,6 +383,12 @@ int main() {
     // small cases with ties
     fails += test_idx_topk(rng, 512, 64, 4, "small k64");
     fails += test_idx_topk(rng, 33, 7, 3, "tiny k7");
+
+    // ---- idx_select's static + dynamic shared memory at the real 2048-pool selection (HIP limit checked here) ----
+#if defined(STRATA_USE_HIP)
+    std::fprintf(stderr, "idx_select:\n");
+    fails += test_idx_select_shared();
+#endif
 
     // ---- nc_mqa_attend ----
     std::fprintf(stderr, "nc_mqa_attend:\n");
