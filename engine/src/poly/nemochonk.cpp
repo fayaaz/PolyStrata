@@ -656,7 +656,14 @@ void NemoChonk::alloc_caches() {
         // (block_layer_ stays false), and reading blocks_[n_layer] would be out of bounds.  The
         // native_mmvq_ids kernel support check covers the trunk's blocks only: the draft block's MXFP4
         // experts fall back to the CPU path without disabling the cache for the trunk's IQ2_S/IQ3_S.
-        const int n_blocks = (int) blocks_.size();
+        // Passe 2: the draft block's experts (MXFP4, larger than the trunk's) no longer join the cache by
+        // default: the chunk size is the maximum over the cached blocks, so with the draft block in, every
+        // trunk slot was oversized (-43 % of the capacity with the unsloth trunk, -29 % with the official
+        // IQ2_M) and the established decode with the draft fell below the no-draft one.  The draft block's
+        // MoE runs on the CPU path (lot 5b) as before lot 7.  NC_DRAFT_CACHE=1 restores the lot 7 behaviour.
+        const char* dc = std::getenv("NC_DRAFT_CACHE");
+        xdraft_cached_ = dc && *dc == '1';
+        const int n_blocks = xdraft_cached_ ? (int) blocks_.size() : std::min((int) blocks_.size(), geo_.n_layer);
         for (int il = 0; il < n_blocks; ++il)
             if (geo_.has_moe(il)) xmoe_blocks_.push_back(il);
         xchunk_bytes_ = 0;
@@ -1906,7 +1913,7 @@ void NemoChonk::run_draft_moe(Block& B, int il, int n) {
     // native_mmvq_ids kernel, CPU from the mapped file otherwise.  The draft block's MXFP4 experts may not
     // have a GPU kernel even when the trunk's IQ2_S/IQ3_S do — the per-block check keeps the trunk on GPU
     // and the draft on CPU in that case.
-    const bool gpu_ok = xcap_bytes_ > 0 && xgpu_ok_ &&
+    const bool gpu_ok = xcap_bytes_ > 0 && xgpu_ok_ && (xdraft_cached_ || il < geo_.n_layer) &&
         kernels::native_mmvq_ids_supported((int) B.up_type) &&
         kernels::native_mmvq_ids_supported((int) B.down_type);
     if (gpu_ok)

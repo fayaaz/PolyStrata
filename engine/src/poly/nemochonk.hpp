@@ -333,6 +333,7 @@ private:
     size_t xchunk_bytes_ = 0;       ///< one chunk's bytes: the largest (up_stride + down_stride) over blocks
     size_t xchunks_ = 0;            ///< the arena's chunk count
     bool xconfigured_ = false;      ///< alloc_caches() has read the configuration (blocks, chunk, cap)
+    bool xdraft_cached_ = false;    ///< the MTP draft block's experts share the VRAM cache (NC_DRAFT_CACHE=1; passe 2)
     std::vector<XSlot> xslots_;     ///< one per chunk
     std::vector<int> xmap_;         ///< (moe block index * n_expert + e) -> chunk index, or -1
     std::vector<int> xmoe_blocks_;  ///< the block indices that have a MoE, in order (xmap_'s block axis)
