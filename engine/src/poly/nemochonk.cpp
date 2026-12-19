@@ -382,6 +382,29 @@ void NemoChonk::load_geometry() {
     check_tu_abi("nemochonk");
     load_shape();
     geo_ = parse_nemochonk_geometry(*gg_);
+    // A main file without the draft block (Unsloth's split: block_count 40, no nextn_predict_layers, per-block
+    // arrays of 40) takes the block from its MTP file (--draft-model, block_ = dg_): that file's metadata
+    // describes the 41 blocks.  It must be this model's, trunk included, before its block's geometry is used.
+    if (block_ && block_ != gg_.get() && geo_.nextn == 0) {
+        const NemochonkGeometry d = parse_nemochonk_geometry(*block_);
+        bool same = d.nextn == 1 && d.n_layer == geo_.n_layer && d.n_embd == geo_.n_embd &&
+                    d.n_vocab == geo_.n_vocab && d.n_head == geo_.n_head && d.head_dim == geo_.head_dim &&
+                    d.n_expert == geo_.n_expert && d.n_used == geo_.n_used && d.latent == geo_.latent &&
+                    d.idx_heads == geo_.idx_heads && d.idx_dim == geo_.idx_dim && d.idx_topk == geo_.idx_topk &&
+                    d.hc == geo_.hc && d.inner == geo_.inner && d.n_group == geo_.n_group;
+        for (int il = 0; same && il < geo_.n_layer; ++il)
+            same = d.kv_heads[(size_t) il] == geo_.kv_heads[(size_t) il] &&
+                   d.ff_dense[(size_t) il] == geo_.ff_dense[(size_t) il] &&
+                   d.ff_exp[(size_t) il] == geo_.ff_exp[(size_t) il];
+        if (!same)
+            throw std::runtime_error("nemochonk: the draft model's file does not describe this model's blocks "
+                                     "(nextn_predict_layers, widths or per-block layout differ)");
+        geo_.block_count = d.block_count;
+        geo_.nextn = d.nextn;
+        geo_.kv_heads = d.kv_heads;
+        geo_.ff_dense = d.ff_dense;
+        geo_.ff_exp = d.ff_exp;
+    }
     inventory_ = nemochonk_inventory(geo_);
     // the widths the core sizes its scratch from: the dense FFN's and the shared expert's (the routed experts'
     // n_ff_exp_ came from load_shape()'s per-layer read)
@@ -430,9 +453,11 @@ void NemoChonk::load_layer(int il) {
         hc_head_read_ = upload(gg_->find("hc_head_read.weight"), "hc_head_read.weight", geo_.hc, 1, kF32);
     const std::string p = "blk." + std::to_string(il) + ".";
     int problems = 0;
+    // the draft block's tensors are in the file it is read from (gg_, or the --draft-model file), as tensor() reads
+    const Shards& gfile = block_ && il >= geo_.n_layer ? *block_ : *gg_;
     for (const NemochonkTensor& e : inventory_) {
         if (e.name.compare(0, p.size(), p) != 0) continue;
-        if (check_one(*gg_, e, problems)) ++checked_;
+        if (check_one(gfile, e, problems)) ++checked_;
     }
     if (problems)
         throw std::runtime_error("nemochonk: block " + std::to_string(il) + " has " +

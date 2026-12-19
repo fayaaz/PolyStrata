@@ -2542,11 +2542,13 @@ void Engine::load_shape() {
     need(n_layer_ > 0 && n_embd_ > 0 && n_embd_ % 32 == 0 && n_vocab_ > 0, "bad block_count or embedding_length");
     need(n_used_ >= 1 && n_used_ <= kMaxUsed && n_used_ <= n_expert_, "bad expert_used_count");
 
-    // a block from another file must be this model's: a pruned model's has fewer experts to choose among
+    // a block from another file must be this model's: a pruned model's has fewer experts to choose among.  The
+    // nemochonk converters pad every shape with trailing 1s ([n_embd, n_expert, 1, 1]); only the leading dims count.
     if (block_ && block_ != gg_.get()) {
         const TensorInfo* gate = tensor(n_layer_, "ffn_gate_inp.weight");
-        if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
-            (int64_t) gate->shape[1] != n_expert_)
+        std::vector<uint64_t> gd = gate ? gate->shape : std::vector<uint64_t>();
+        while (gd.size() > 2 && gd.back() == 1) gd.pop_back();
+        if (!gate || gd.size() != 2 || (int64_t) gd[0] != n_embd_ || (int64_t) gd[1] != n_expert_)
             throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's router is " +
                                      (gate ? shape_of(*gate) : std::string("missing")) + ", the model's layers have [" +
                                      std::to_string(n_embd_) + ", " + std::to_string(n_expert_) + "]");
