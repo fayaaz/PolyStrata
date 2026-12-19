@@ -2838,7 +2838,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         try {
-            const int n = strata::poly::check_nemochonk_structure(o.model, o.shards);
+            const int n = strata::poly::check_nemochonk_structure(o.model, o.shards, o.draft_model);
             std::fprintf(stderr, "strata-poly: --check-structure: %d tensors OK\n", n);
             return 0;
         } catch (const std::exception& e) {

@@ -107,7 +107,13 @@ std::vector<NemochonkTensor> nemochonk_inventory(const NemochonkGeometry& geo);
 /// metadata, then checks every tensor of the inventory is present with its expected shape and that the file
 /// holds no unexpected tensor.  Prints a summary to stderr.  Returns the number of tensors checked; throws
 /// std::runtime_error naming the first mismatch.
-int check_nemochonk_structure(const std::string& path, const std::vector<std::string>& shards);
+///
+/// Passe 2: with `draft_path` (--draft-model), the MTP block is read from that file like the engine does: a main file
+/// without a draft block (Unsloth's split) takes its per-block geometry from the MTP file after the same compatibility
+/// check as NemoChonk::load_geometry(), and the draft block's tensors are checked in the MTP file (which may also carry
+/// copies of token_embd/output, shape-checked when present, and nothing else).
+int check_nemochonk_structure(const std::string& path, const std::vector<std::string>& shards,
+                              const std::string& draft_path = "");
 
 /// The engine class for the architecture.  Lots 1-3: the structure check, the HC trunk (read/write kernels +
 /// wiring) with the dense upload, and the recurrent Householder mixer with its caches.  The attention blocks'

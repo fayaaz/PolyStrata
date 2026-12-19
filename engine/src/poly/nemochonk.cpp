@@ -134,6 +134,29 @@ bool check_one(const Shards& g, const NemochonkTensor& e, int& problems) {
 
 }  // namespace
 
+// A main file without the draft block (Unsloth's split: block_count 40, no nextn_predict_layers, per-block arrays of
+// 40) takes the block from its MTP file, whose metadata describes the 41 blocks.  It must be this model's, trunk
+// included, before its block's geometry is used.  Returns false (geo untouched) when it is not.  Shared by
+// NemoChonk::load_geometry() and check_nemochonk_structure() so that the check says what the load will do.
+static bool take_draft_geometry(NemochonkGeometry& geo, const NemochonkGeometry& d) {
+    bool same = d.nextn == 1 && d.n_layer == geo.n_layer && d.n_embd == geo.n_embd && d.n_vocab == geo.n_vocab &&
+                d.n_head == geo.n_head && d.head_dim == geo.head_dim && d.n_expert == geo.n_expert &&
+                d.n_used == geo.n_used && d.latent == geo.latent && d.idx_heads == geo.idx_heads &&
+                d.idx_dim == geo.idx_dim && d.idx_topk == geo.idx_topk && d.hc == geo.hc && d.inner == geo.inner &&
+                d.n_group == geo.n_group;
+    for (int il = 0; same && il < geo.n_layer; ++il)
+        same = d.kv_heads[(size_t) il] == geo.kv_heads[(size_t) il] &&
+               d.ff_dense[(size_t) il] == geo.ff_dense[(size_t) il] &&
+               d.ff_exp[(size_t) il] == geo.ff_exp[(size_t) il];
+    if (!same) return false;
+    geo.block_count = d.block_count;
+    geo.nextn = d.nextn;
+    geo.kv_heads = d.kv_heads;
+    geo.ff_dense = d.ff_dense;
+    geo.ff_exp = d.ff_exp;
+    return true;
+}
+
 NemochonkGeometry parse_nemochonk_geometry(const Shards& g) {
     const std::string pre = arch_prefix(g);
     if (pre != "nemochonk.") bad("the file's architecture is '" + pre.substr(0, pre.size() - 1) + "', not nemochonk");
@@ -286,13 +309,31 @@ std::vector<NemochonkTensor> nemochonk_inventory(const NemochonkGeometry& geo) {
     return out;
 }
 
-int check_nemochonk_structure(const std::string& path, const std::vector<std::string>& shards) {
+int check_nemochonk_structure(const std::string& path, const std::vector<std::string>& shards,
+                              const std::string& draft_path) {
     Shards g(path, shards);
     const MetaValue* arch = g.get("general.architecture");
     if (!arch || arch->s != "nemochonk")
         throw std::runtime_error(path + " is a '" + (arch ? arch->s : "?") +
                                  "' model: --check-structure knows nemochonk only (lots 1-7)");
-    const NemochonkGeometry geo = parse_nemochonk_geometry(g);
+    NemochonkGeometry geo = parse_nemochonk_geometry(g);
+    // Passe 2: the MTP file of --draft-model, read as the engine reads it (see take_draft_geometry)
+    std::unique_ptr<Shards> dg;
+    if (!draft_path.empty()) {
+        dg = std::make_unique<Shards>(draft_path);
+        const MetaValue* darch = dg->get("general.architecture");
+        if (!darch || darch->s != "nemochonk")
+            throw std::runtime_error(draft_path + " is a '" + (darch ? darch->s : "?") +
+                                     "' model: --draft-model must be a nemochonk MTP file");
+        const NemochonkGeometry d = parse_nemochonk_geometry(*dg);
+        if (geo.nextn == 0) {
+            if (!take_draft_geometry(geo, d))
+                throw std::runtime_error(draft_path + " is not a file of this model: it does not describe this "
+                                         "model's blocks (nextn_predict_layers, widths or per-block layout differ)");
+        } else if (d.nextn != 1 || d.n_layer != geo.n_layer || d.n_embd != geo.n_embd || d.n_expert != geo.n_expert)
+            throw std::runtime_error(draft_path + " is not a file of this model: its geometry differs from the "
+                                     "model's (nextn_predict_layers, layers, embedding or experts)");
+    }
     const std::vector<NemochonkTensor> inventory = nemochonk_inventory(geo);
     std::fprintf(stderr,
                  "strata-poly: nemochonk: %d blocks (%d model + %d MTP draft), n_embd %d, vocab %d, %d experts "
@@ -301,9 +342,12 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
                  geo.latent, geo.idx_heads, geo.idx_dim, geo.idx_topk, geo.n_group, geo.state, geo.inner, geo.hc);
     int problems = 0, ok = 0;
     std::set<std::string> expected;
+    const std::string dp = "blk." + std::to_string(geo.n_layer) + ".";   // the draft block's tensors
     for (const NemochonkTensor& e : inventory) {
         expected.insert(e.name);
-        if (check_one(g, e, problems)) ++ok;
+        // with an MTP file the draft block is read from it (as load_layer does), the rest from the main file
+        const bool in_draft = dg && e.name.compare(0, dp.size(), dp) == 0;
+        if (check_one(in_draft ? *dg : g, e, problems)) ++ok;
     }
     // no tensor of the file may be outside the inventory
     g.each([&](const TensorInfo& t) {
@@ -313,10 +357,25 @@ int check_nemochonk_structure(const std::string& path, const std::vector<std::st
             ++problems;
         }
     });
+    // the MTP file holds the draft block, and may carry copies of the embeddings and the head (Unsloth's does):
+    // those must have the main file's shapes when present, and nothing else is allowed
+    if (dg) {
+        dg->each([&](const TensorInfo& t) {
+            if (t.name == "token_embd.weight" || t.name == "output.weight") {
+                for (const NemochonkTensor& e : inventory)
+                    if (e.name == t.name) check_one(*dg, e, problems);
+            } else if (t.name.compare(0, dp.size(), dp) != 0 || expected.find(t.name) == expected.end()) {
+                std::fprintf(stderr, "strata-poly: nemochonk: UNEXPECTED tensor %s %s in the MTP file\n",
+                             t.name.c_str(), shape_of(t).c_str());
+                ++problems;
+            }
+        });
+    }
     if (problems)
         throw std::runtime_error("nemochonk structure check failed: " + std::to_string(problems) + " problem(s) in " +
-                                 path);
-    std::fprintf(stderr, "strata-poly: nemochonk: structure OK: %d tensors present with their expected shapes\n", ok);
+                                 path + (dg ? " + " + draft_path : std::string()));
+    std::fprintf(stderr, "strata-poly: nemochonk: structure OK: %d tensors present with their expected shapes%s\n", ok,
+                 dg ? " (MTP file included)" : "");
     return ok;
 }
 
@@ -385,26 +444,10 @@ void NemoChonk::load_geometry() {
     // A main file without the draft block (Unsloth's split: block_count 40, no nextn_predict_layers, per-block
     // arrays of 40) takes the block from its MTP file (--draft-model, block_ = dg_): that file's metadata
     // describes the 41 blocks.  It must be this model's, trunk included, before its block's geometry is used.
-    if (block_ && block_ != gg_.get() && geo_.nextn == 0) {
-        const NemochonkGeometry d = parse_nemochonk_geometry(*block_);
-        bool same = d.nextn == 1 && d.n_layer == geo_.n_layer && d.n_embd == geo_.n_embd &&
-                    d.n_vocab == geo_.n_vocab && d.n_head == geo_.n_head && d.head_dim == geo_.head_dim &&
-                    d.n_expert == geo_.n_expert && d.n_used == geo_.n_used && d.latent == geo_.latent &&
-                    d.idx_heads == geo_.idx_heads && d.idx_dim == geo_.idx_dim && d.idx_topk == geo_.idx_topk &&
-                    d.hc == geo_.hc && d.inner == geo_.inner && d.n_group == geo_.n_group;
-        for (int il = 0; same && il < geo_.n_layer; ++il)
-            same = d.kv_heads[(size_t) il] == geo_.kv_heads[(size_t) il] &&
-                   d.ff_dense[(size_t) il] == geo_.ff_dense[(size_t) il] &&
-                   d.ff_exp[(size_t) il] == geo_.ff_exp[(size_t) il];
-        if (!same)
-            throw std::runtime_error("nemochonk: the draft model's file does not describe this model's blocks "
-                                     "(nextn_predict_layers, widths or per-block layout differ)");
-        geo_.block_count = d.block_count;
-        geo_.nextn = d.nextn;
-        geo_.kv_heads = d.kv_heads;
-        geo_.ff_dense = d.ff_dense;
-        geo_.ff_exp = d.ff_exp;
-    }
+    if (block_ && block_ != gg_.get() && geo_.nextn == 0 &&
+        !take_draft_geometry(geo_, parse_nemochonk_geometry(*block_)))
+        throw std::runtime_error("nemochonk: the draft model's file does not describe this model's blocks "
+                                 "(nextn_predict_layers, widths or per-block layout differ)");
     inventory_ = nemochonk_inventory(geo_);
     // the widths the core sizes its scratch from: the dense FFN's and the shared expert's (the routed experts'
     // n_ff_exp_ came from load_shape()'s per-layer read)

@@ -476,6 +476,14 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   endif()
   add_test(NAME poly_nemochonk_draft_test COMMAND poly_nemochonk_draft_test)
   set_tests_properties(poly_nemochonk_draft_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # NemoChonk's `strata-poly --check-structure --draft-model` (passe 2 of the Unsloth switch): synthetic header-only GGUFs
+  # (a trunk without the draft block + its MTP file), checked both ways.  No card, no model; skipped (77) without Python.
+  find_program(_nc_check_python NAMES python3 python)
+  if(_nc_check_python)
+    add_test(NAME poly_nemochonk_check_test
+             COMMAND ${_nc_check_python} ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/nemochonk_check_test.py $<TARGET_FILE:strata-poly>)
+    set_tests_properties(poly_nemochonk_check_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # Expert Deferral: doorbell ping-pong deferral, disabled parity, window min_rank and Inkling 2 linear f_conv
   add_executable(poly_defer_test src/poly/defer_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_defer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
