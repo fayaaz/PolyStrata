@@ -154,7 +154,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
-    "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF": "33135485d074dfb14ae97e65f0c42b35b320fa89",   # 2026-12-17
+    "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF": "bba6846a4e3ac82f21905d03d70607fab2810fda",             # 2026-12-18 (adds the BF16 vision encoder)
 }
 
 
@@ -1342,19 +1342,25 @@ FAMILIES = {
                              (32785752352, "43bdc1b0cb764b5531d320816fb6004245256a414bfd55f1fdb69e3db42eaa57"),
                              "mmproj-F16.gguf":
                              (908724544, "39db176176a904b101f5173a4f03e785990f9279f94ab373c4fd629ae7011817")}},
-    # Mistral 5 Nano (NemoChonk 95B-A7B Preview, llama.cpp's "nemochonk"): text only, run by strata-poly from
+    # Mistral 5 Nano (NemoChonk 95B-A7B Preview, llama.cpp's "nemochonk"): text and images, run by strata-poly from
     # AtomicChat's MXFP4_MOE split GGUF (two shards, 53.4 GB): 32 GDP recurrent mixers, 8 sparse-attention layers,
     # 28 MoE layers of 512 experts (top 10 + 1 shared) and 4 dense layers.  The engine reads only MXFP4_MOE for now.
-    # Its default context is 64K (the cache rows are 12,288 B a token); 200K is offered too.  No chat template with
-    # tools comes in the file, so setup writes the model's own (serve/mistral_nemochonk.jinja) into the tokenizer.
-    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)", "by": "Mistral AI; MXFP4_MOE GGUF by AtomicChat",
+    # Pictures use the 3.4 GB Pixtral (patch_merge) vision encoder; its tower runs on the CPU in this version.  Its
+    # default context is 64K (the cache rows are 12,288 B a token); 200K is offered too.  No chat template with tools
+    # comes in the file, so setup writes the model's own (serve/mistral_nemochonk.jinja) into the tokenizer.
+    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)", "by": "Mistral AI; GGUF and BF16 vision encoder by AtomicChat",
                   "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
-                           "default; a 53 GB MXFP4_MOE file, ~57 GB of RAM beside an 8 GB card; text only",
-                  "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF") +
+                           "default; a 53 GB MXFP4_MOE file, ~57 GB of RAM beside an 8 GB card; reads pictures with a "
+                           "3.4 GB vision encoder",
+                  "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF") +
                         "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/",
                   "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf", "shards": 2,
                   "tag": "nemochonk-", "name": "mistral-5-nano", "arch": "nemochonk", "engine": "poly",
-                  "vision": False, "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
+                  "vision": True, "vision_cpu_only": True,
+                  "mmproj_hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF"),
+                  "mmproj": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+                  "vision_gb": 3.4, "vision_vram_gb": 4.5,
+                  "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
                   "default_context": 65536,
                   "contexts": [8192, 32768, 65536, 131072, 204800],
                   "local_template": "serve/mistral_nemochonk.jinja",
@@ -1365,7 +1371,9 @@ FAMILIES = {
                   "sha256": {"NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf":
                              (31282506496, "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"),
                              "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf":
-                             (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7")}},
+                             (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"),
+                             "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf":
+                             (3375478720, "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd")}},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
@@ -11581,15 +11589,19 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     # images: the encoder on the GPU takes VRAM the experts would have, so a small card gets it on the CPU
     vision = "none"
     if sees:
-        auto = "gpu" if vram >= POLY_VISION_GPU_GB else "cpu"
+        auto = "cpu" if fam.get("vision_cpu_only") else ("gpu" if vram >= POLY_VISION_GPU_GB else "cpu")
         if a.vision:
             vision = {"yes": auto, "no": "none"}.get(a.vision, a.vision)
+            if vision == "gpu" and fam.get("vision_cpu_only"):
+                warn(f"--vision gpu: {title}'s picture reader runs on the CPU in this version; using the CPU reader")
+                vision = "cpu"
         else:
             say()
             say(f"  Images: the model can also read pictures (screenshots, photos, scanned pages). This adds a "
                 f"{fam['vision_gb']} GB")
             say("  download and a compile of the image encoder, which " +
-                (f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture)."
+                ("runs on the CPU in this version (a few seconds a picture)." if fam.get("vision_cpu_only") else
+                 f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture)."
                  if auto == "gpu" else
                  f"runs on the CPU on this card (a few seconds a picture; --vision gpu: ~{fam['vision_vram_gb']} "
                  "GB of VRAM)."))

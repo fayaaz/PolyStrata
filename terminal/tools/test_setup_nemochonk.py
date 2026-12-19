@@ -1,5 +1,5 @@
 """Tests for setup.py's Mistral 5 Nano (NemoChonk): its pinned MXFP4_MOE file, the 64K default context, its local
-chat template, and the install by strata-poly's steps (text only, one card).
+chat template and Pixtral vision encoder, and the install by strata-poly's steps (one card).
 
     python -m unittest tools.test_setup_nemochonk
 """
@@ -19,12 +19,13 @@ from tools import test_setup_glm as glm_tests  # noqa: E402
 FAM = setup.FAMILIES["nemochonk"]
 FILE1 = "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf"
 FILE2 = "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf"
+MMPROJ = "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
 
 
 class Pins(unittest.TestCase):
     def test_the_file_and_pins(self):
         self.assertEqual(list(setup.family_models("nemochonk")), ["MXFP4_MOE"])
-        self.assertRegex(FAM["hf"], r"^https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/"
+        self.assertRegex(FAM["hf"], r"^https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/"
                                    r"[0-9a-f]{40}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/$")
         self.assertEqual([setup.model_file(FAM, "MXFP4_MOE", i) for i in (1, 2)], [FILE1, FILE2])
         self.assertEqual(setup.model_shards(FAM, "MXFP4_MOE"), 2)
@@ -32,6 +33,11 @@ class Pins(unittest.TestCase):
         self.assertEqual(FAM["sha256"][FILE2], (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"))
         self.assertAlmostEqual((FAM["sha256"][FILE1][0] + FAM["sha256"][FILE2][0]) / 1e9,
                                FAM["models"]["MXFP4_MOE"]["download_gb"], delta=0.05)
+        # pictures: the BF16 Pixtral mmproj, run on the CPU in this version
+        self.assertIs(FAM["vision"], True)
+        self.assertTrue(FAM["vision_cpu_only"])
+        self.assertEqual(FAM["mmproj"], MMPROJ)
+        self.assertEqual(FAM["sha256"][MMPROJ], (3375478720, "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd"))
         self.assertEqual(setup.POLY_GGUF_ARCHS["nemochonk"], ("nemochonk",))
         self.assertEqual(FAM["row_bytes"], 12288)
         self.assertEqual(FAM["default_context"], 65536)
@@ -69,6 +75,28 @@ class Main(unittest.TestCase):
         self.assertNotIn("vision", cfg)
         self.assertEqual((pack / "tokenizer" / "chat_template.jinja").read_text(),
                          (ROOT / FAM["local_template"]).read_text())
+
+    def test_install_with_the_vision_encoder(self):
+        self.downloads, self.runs, self.verified = [], [], []
+        code, out, cfg = self.main(["--vision", "yes"], family="nemochonk", model="MXFP4_MOE", ram=64.0, vram=16.0)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.downloads, [FAM["hf"] + FILE1, FAM["hf"] + FILE2, FAM["mmproj_hf"] + MMPROJ])
+        self.assertEqual(self.verified, [(FILE1, *FAM["sha256"][FILE1]), (FILE2, *FAM["sha256"][FILE2]),
+                                         (MMPROJ, *FAM["sha256"][MMPROJ])])
+        vis = cfg["vision"]
+        self.assertEqual(vis["exe"], str(self.t / setup.ENGINE_POLY_DIR / setup.VEXE))
+        self.assertEqual(Path(vis["mmproj"]), self.t / "models" / "nemochonk-MXFP4_MOE" / MMPROJ)
+        self.assertFalse(vis["gpu"])
+        self.assertEqual(vis["max_tokens"], 300)
+        self.assertNotIn("cpu_exe", vis)
+        self.assertIn("images: on (encoder on the CPU)", out)
+
+    def test_a_gpu_vision_reader_asks_for_the_cpu_reader(self):
+        self.downloads, self.runs, self.verified = [], [], []
+        code, out, cfg = self.main(["--vision", "gpu"], family="nemochonk", model="MXFP4_MOE", ram=64.0, vram=31.84)
+        self.assertEqual(code, 0, out)
+        self.assertIn("runs on the CPU in this version", out)
+        self.assertFalse(cfg["vision"]["gpu"])
 
     def test_the_context_question_recommends_64k_and_offers_200k(self):
         code, out, _ = self.main(family="nemochonk", model="MXFP4_MOE", ram=64.0, vram=16.0,
