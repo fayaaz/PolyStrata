@@ -1520,6 +1520,14 @@ protected:
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
     size_t mqx_bytes_ = 0;
+    // Passe 2 (NC_DENSE_MMQ=1, opt-in): an architecture without MoE tiles (NemoChonk: L.moe stays false, so mmq_ is never
+    // made) multiplies a prompt batch's dense matrices by Mmq's batched kernels (tile or BLAS), with buffers of their own,
+    // instead of the 8-token mmvq slices that read every weight once per 8 tokens.  Made at the first prompt batch.
+    std::unique_ptr<Mmq> dmmq_;
+    void* dmqx_ = nullptr;                    ///< the batch's tokens quantized for such a product
+    size_t dmqx_bytes_ = 0, dmmq_floats_ = 0, dmmq_halves_ = 0;
+    bool dmmq_tried_ = false;
+    void setup_dense_mmq();
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned

@@ -61,6 +61,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <map>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -6760,6 +6761,74 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
     return s;
 }
 
+// PASSE2-PROF (experimental, not committed): NC_PROF_LIN=1 times every prompt-batch dense product by tensor type
+// and shape (stream drained before and after, so the run is slower), printed at exit.
+namespace {
+struct LinProf {
+    std::map<std::string, std::pair<double, long>> acc;
+    ~LinProf() {
+        if (acc.empty()) return;
+        double tot = 0;
+        for (auto& kv : acc) tot += kv.second.first;
+        std::fprintf(stderr, "NC_PROF_LIN: dense prompt products, total %.0f ms\n", tot);
+        for (auto& kv : acc)
+            std::fprintf(stderr, "NC_PROF_LIN:   %-34s %9.1f ms  %6ld calls  %7.3f ms/call\n", kv.first.c_str(), kv.second.first,
+                         kv.second.second, kv.second.first / (double) kv.second.second);
+    }
+};
+LinProf g_linprof;
+struct LinTimer {
+    bool on;
+    std::string key;
+    void* st;
+    std::chrono::steady_clock::time_point t0;
+    LinTimer(bool o, int type, int n_out, int n_in, void* s) : on(o), st(s) {
+        if (!on) return;
+        key = "type " + std::to_string(type) + " [" + std::to_string(n_out) + " x " + std::to_string(n_in) + "]";
+        cudaStreamSynchronize(cs(st));
+        t0 = std::chrono::steady_clock::now();
+    }
+    ~LinTimer() {
+        if (!on) return;
+        cudaStreamSynchronize(cs(st));
+        auto& e = g_linprof.acc[key];
+        e.first += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        e.second += 1;
+    }
+};
+}  // namespace
+
+// Passe 2: the buffers of NC_DENSE_MMQ's dense prompt products (see engine.hpp), sized over the quantized matrices
+// upload() kept (the output head's [vocab x n_embd] excluded: it only ever sees a few rows).
+void Engine::setup_dense_mmq() {
+    dmmq_tried_ = true;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const char* on = std::getenv("NC_DENSE_MMQ");
+    if (!(on && *on == '1') || mmq_ || rows_ < kStageRows) return;
+    Mmq::Work need;
+    size_t q8 = 0;
+    for (const Dev& d : mats_) {
+        if (d.p == output_.p || !Mmq::fits((int) d.type, d.n_out, d.n_in)) continue;
+        const Mmq::Work w = Mmq::work((int) d.type, d.n_out, d.n_in, rows_, false, d.n_out);
+        need.floats = std::max(need.floats, w.floats);
+        need.halves = std::max(need.halves, w.halves);
+        q8 = std::max(q8, Mmq::q8_bytes(rows_, d.n_in));
+    }
+    if (!q8) return;
+    dmmq_ = std::make_unique<Mmq>();
+    dmqx_ = dmalloc(q8, "the dense prompt products' tokens");
+    dmqx_bytes_ = q8;
+    float* y = need.floats ? (float*) dmalloc(need.floats * sizeof(float), "the dense prompt products") : nullptr;
+    void* dq = need.halves ? dmalloc(need.halves * 2, "the dense prompt products' halves") : nullptr;
+    dmmq_floats_ = need.floats;
+    dmmq_halves_ = need.halves;
+    dmmq_->give(y, need.floats, dq, need.halves, blas_);
+    if (blas_ws_ && blas_ws_bytes_ > 0) dmmq_->set_blas_workspace(blas_ws_, blas_ws_bytes_);
+    std::fprintf(stderr, "strata-poly: NC_DENSE_MMQ: dense prompt products by Mmq (tokens %zu MiB, products %zu MiB, halves %zu MiB)\n",
+                 q8 >> 20, (need.floats * sizeof(float)) >> 20, (need.halves * 2) >> 20);
+#endif
+}
+
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && !recording_ && (rows_per_x == 0 || rows_per_x == w.n_out) &&
@@ -6788,6 +6857,8 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
     }
+    static const bool plin = [] { const char* v = std::getenv("NC_PROF_LIN"); return v && *v == '1'; }();
+    LinTimer lin_timer(plin && n >= kStageRows, (int) w.type, w.n_out, w.n_in, st_);
     // a prompt batch: llama.cpp's matrix-matrix kernels read the weights once for all the tokens
     if (mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
         if (prompt_lent_ || work_lent_)
@@ -6807,6 +6878,19 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (n >= kStageRows && !mmq_ && !recording_) {
+        if (!dmmq_tried_) setup_dense_mmq();
+        if (dmmq_ && w.p != output_.p && Mmq::fits((int) w.type, w.n_out, w.n_in) && n <= rows_) {
+            const Mmq::Work need = Mmq::work((int) w.type, w.n_out, w.n_in, n, false, w.n_out);
+            if (need.floats <= dmmq_floats_ && need.halves <= dmmq_halves_ && Mmq::q8_bytes(n, w.n_in) <= dmqx_bytes_) {
+                Mmq::quantize(x, nullptr, dmqx_, (int) w.type, w.n_in, w.n_in, n, st_);
+                dmmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, dmqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
+                return;
+            }
+        }
+    }
+#endif
     if (!xq) {
         // the tokens' blocks are back to back, so they quantize as one long vector
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
