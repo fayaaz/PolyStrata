@@ -6701,6 +6701,108 @@ __global__ void nc_mqa_attend_kernel(const float* __restrict__ q, const float* _
     for (int i = 0; i < width; ++i) o[d0 + i] = acc[i] * inv_l;
 }
 
+// Worker 2: the same MQA attention in key packets, opt-in through NC_MQA_TILE=1 on the supported head dims
+// (64, 128, 256; the real geometry is 256) and batches of at least NC_MQA_TILE_MIN_ROWS rows (a shorter batch
+// would put one block a token on too few of the card's compute units; it keeps the scalar launch).  A block of
+// 256 threads covers one token and up to NC_MQA_TILE_HEADS heads (grid.x = ceil(n_head / 16)), so the shared
+// k/v head is read once a token instead of once a (token, head) pair, and the token's queries are staged in
+// shared memory once.  Each packet scores NC_MQA_TILE_KEYS keys at once, one warp a key, behind one
+// __syncthreads() a packet (the score buffer is double-buffered); the online softmax update then runs key by
+// key in the scalar kernel's order with the same expressions, so every output bit is the scalar kernel's.
+// Other geometries keep the scalar launch.
+constexpr int NC_MQA_TILE_HEADS = 16, NC_MQA_TILE_KEYS = 8, NC_MQA_TILE_THREADS = 256, NC_MQA_TILE_MIN_ROWS = 8;
+template <int DIM>
+__global__ void __launch_bounds__(NC_MQA_TILE_THREADS)
+nc_mqa_attend_tiled_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                           const float* __restrict__ v, const int32_t* __restrict__ sel, int n_sel,
+                           float* __restrict__ out, int n_head, int n_kv, float scale, int64_t pos,
+                           bool causal_sel) {
+    constexpr int G = NC_MQA_TILE_THREADS / NC_MQA_TILE_HEADS;   // 16 threads a head
+    constexpr int MAXW = (DIM + G - 1) / G;                       // a thread's output dims at most
+    __shared__ float sh_q[NC_MQA_TILE_HEADS][DIM];
+    __shared__ float sh_score[2][NC_MQA_TILE_HEADS][NC_MQA_TILE_KEYS];
+    const int t = blockIdx.y, h0 = int(blockIdx.x) * NC_MQA_TILE_HEADS;
+    const int lh_count = min(NC_MQA_TILE_HEADS, n_head - h0);
+    const int64_t p = pos + t;
+    int n_keys;
+    if (sel) {
+        n_keys = n_sel;
+    } else {
+        n_keys = (int) min((int64_t) n_kv, p + 1);
+    }
+    float* const o = out + (size_t) t * n_head * DIM;
+    if (n_keys <= 0) {   // block-uniform, as in the scalar kernel: every output element is 0.0f
+        for (int e = threadIdx.x; e < lh_count * DIM; e += NC_MQA_TILE_THREADS)
+            o[(size_t) (h0 + e / DIM) * DIM + e % DIM] = 0.0f;
+        return;
+    }
+    // The block's queries, staged once: every scoring warp reads them from shared memory for every key.
+    for (int e = threadIdx.x; e < NC_MQA_TILE_HEADS * DIM; e += NC_MQA_TILE_THREADS) {
+        const int lh = e / DIM;
+        sh_q[lh][e % DIM] = h0 + lh < n_head ? q[((size_t) t * n_head + h0 + lh) * DIM + e % DIM] : 0.0f;
+    }
+    __syncthreads();
+    const int lh = threadIdx.x / G, slot = threadIdx.x % G, h = h0 + lh;
+    const int d0 = slot * DIM / G, d1 = (slot + 1) * DIM / G, width = d1 - d0;
+    float acc[MAXW];   // DIM <= 256 at 16 threads a head
+    for (int i = 0; i < width; ++i) acc[i] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    const int warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    for (int j0 = 0, packet = 0; j0 < n_keys; j0 += NC_MQA_TILE_KEYS, ++packet) {
+        const int keys = min(NC_MQA_TILE_KEYS, n_keys - j0), buf = packet & 1;
+        // Scoring: warp w takes the key j0 + w and scores it against every local head, its key row loaded
+        // once into registers and reused across the heads.  The per-lane sum (lane, lane + 32, ... in
+        // order), warp_sum and the scale multiply are the scalar kernel's, so each score has its bits; an
+        // invalid key scores 0.0f and is skipped below, as there.
+        const int j = j0 + warp;
+        int key_idx = 0;
+        bool valid = false;
+        if (j < n_keys) {
+            key_idx = sel ? sel[(size_t) t * n_sel + j] : j;
+            valid = key_idx >= 0 && key_idx < n_kv && (!causal_sel || key_idx <= p);
+        }
+        if (valid) {
+            const float* const krow = k + (size_t) key_idx * DIM;
+            float kv[DIM / WARP];
+#pragma unroll
+            for (int u = 0; u < DIM / WARP; ++u) kv[u] = krow[lane + u * WARP];
+            for (int lh2 = 0; lh2 < lh_count; ++lh2) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int u = 0; u < DIM / WARP; ++u) dot += sh_q[lh2][lane + u * WARP] * kv[u];
+                dot = warp_sum(dot) * scale;
+                if (lane == 0) sh_score[buf][lh2][warp] = dot;
+            }
+        } else if (lane == 0) {
+            for (int lh2 = 0; lh2 < lh_count; ++lh2) sh_score[buf][lh2][warp] = 0.0f;
+        }
+        __syncthreads();   // the packet's scores are ready; the next packet writes the other buffer
+        // Online softmax update, key by key in the scalar kernel's order and with its expressions; each
+        // thread owns one head's dim slice, as the scalar kernel's threads own theirs, so every element's
+        // update sequence, and every bit, is the scalar kernel's.
+        if (h < n_head) {
+            for (int jj = 0; jj < keys; ++jj) {
+                const int kidx = sel ? sel[(size_t) t * n_sel + j0 + jj] : j0 + jj;
+                const bool kvalid = kidx >= 0 && kidx < n_kv && (!causal_sel || kidx <= p);
+                if (!kvalid) continue;   // uniform across the head's threads: no sync is skipped
+                const float score = sh_score[buf][lh][jj];
+                const float m_new = fmaxf(m, score);
+                const float alpha = m == -INFINITY ? 0.0f : expf(m - m_new);
+                const float pj = expf(score - m_new);
+                l = l * alpha + pj;
+                m = m_new;
+                const float* const vj = v + (size_t) kidx * DIM;
+                for (int i = 0; i < width; ++i) acc[i] = acc[i] * alpha + pj * vj[d0 + i];
+            }
+        }
+    }
+    if (h < n_head) {
+        const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+        float* const oh = o + (size_t) h * DIM;
+        for (int i = 0; i < width; ++i) oh[d0 + i] = acc[i] * inv_l;
+    }
+}
+
 // Host wrappers.
 
 void nc_idx_score(const float* q, const float* w, const float* k, float* score, int dim, int heads,
@@ -6733,6 +6835,29 @@ void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t
         throw std::invalid_argument("nc_mqa_attend: 1-2048 dim, positive heads, n_kv, rows");
     if (sel && (n_sel <= 0 || n_sel > 2048))
         throw std::invalid_argument("nc_mqa_attend: 1-2048 selected rows");
+    const char* const tiled = std::getenv("NC_MQA_TILE");
+    if (tiled && *tiled == '1' && rows >= NC_MQA_TILE_MIN_ROWS) {
+        const dim3 grid((unsigned) (n_head + NC_MQA_TILE_HEADS - 1) / NC_MQA_TILE_HEADS, (unsigned) rows);
+        // The supported head dims only; any other geometry keeps the scalar launch below.
+        if (dim == 256) {
+            nc_mqa_attend_tiled_kernel<256><<<grid, NC_MQA_TILE_THREADS, 0, cs(stream)>>>(q, k, v, sel, n_sel, out,
+                                                                                          n_head, n_kv, scale, pos,
+                                                                                          causal_sel);
+            return;
+        }
+        if (dim == 128) {
+            nc_mqa_attend_tiled_kernel<128><<<grid, NC_MQA_TILE_THREADS, 0, cs(stream)>>>(q, k, v, sel, n_sel, out,
+                                                                                          n_head, n_kv, scale, pos,
+                                                                                          causal_sel);
+            return;
+        }
+        if (dim == 64) {
+            nc_mqa_attend_tiled_kernel<64><<<grid, NC_MQA_TILE_THREADS, 0, cs(stream)>>>(q, k, v, sel, n_sel, out,
+                                                                                         n_head, n_kv, scale, pos,
+                                                                                         causal_sel);
+            return;
+        }
+    }
     nc_mqa_attend_kernel<<<dim3((unsigned) n_head, (unsigned) rows), 256, 0, cs(stream)>>>(q, k, v, sel, n_sel,
                                                                                            out, dim, n_head, n_kv,
                                                                                            scale, pos, causal_sel);
