@@ -48,6 +48,7 @@
 
 #include "engine.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -375,6 +376,24 @@ private:
     std::vector<int> xl_miss_, xl_slot_, xl_cnt_, xl_start_, xl_order_;   ///< call scratch (host)
     std::vector<uint64_t> xl_seen_;
     uint64_t xl_call_ = 0;
+    // Opus 3: the read-ahead (NC_READ_AHEAD).  When a prompt batch reaches a MoE block, the card still has the layers
+    // since the last block queued (the attention, the recurrent mixers) and this thread only waits for the router's
+    // ids.  It reads the file meanwhile: the experts the block touched in the previous batch that neither the VRAM
+    // cache nor the host tier holds, into a pinned buffer, from which load_experts() copies (or fills the host tier)
+    // instead of reading.  Same bytes, same products in the same order: the outputs are bit for bit those without it.
+    void read_ahead(Block& B, int bi);
+    uint8_t* xpre_ = nullptr;                  ///< pinned, xpre_chunks_ chunks of xchunk_bytes_
+    size_t xpre_chunks_ = 0;
+    int xpre_bi_ = -1;                          ///< the MoE block index the buffer holds experts of, -1: none
+    std::vector<int> xpre_slot_, xpre_list_;    ///< expert -> buffer chunk (or -1); the experts read ahead
+    std::vector<uint8_t> xl_touch_;             ///< (moe block index * n_expert + e) -> touched by the block's last batch
+    uint64_t xpre_reads_ = 0, xpre_used_ = 0;
+    double xp_pre_ = 0, xp_wait_ = 0;           ///< ms reading ahead; ms then waiting for the card (NC_PROF)
+    // Opus 3 (NC_PROF_MIX=1): the mixers' time, the stream synchronized at each mark — 0 the MQA and indexer projections,
+    // 1 the indexer's scores, 2 its top-k, 3 the MQA attention, 4 the Householder mixer (ms, summed over calls)
+    void prof_mark(int slot);                   ///< slot < 0: start a span; else add the time since the last mark to slot
+    std::chrono::steady_clock::time_point xp_t_{};
+    double xp_mix_[5] = {0, 0, 0, 0, 0};
     // lot 9 (NC_PROF=1): where the routed experts' time goes (ms, summed over calls; the stream is synchronized
     // between the phases, so the run is slower than without NC_PROF)
     bool xprof_ = false;

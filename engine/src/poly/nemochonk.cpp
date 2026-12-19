@@ -355,6 +355,17 @@ void NemoChonk::print_cache_stats() const {
                      "nemochonk: NC_PROF routed experts: %llu calls, %llu rows; route+ids %.0f ms, loads (H2D) %.0f ms, "
                      "grouped products %.0f ms\n",
                      (unsigned long long) xp_calls_, (unsigned long long) xp_rows_, xp_route_, xp_load_, xp_comp_);
+    if (xp_mix_[0] + xp_mix_[1] + xp_mix_[2] + xp_mix_[3] + xp_mix_[4] > 0)
+        std::fprintf(stderr,
+                     "nemochonk: NC_PROF_MIX mixers (opus 3): mqa+indexer projections %.0f ms, indexer scores %.0f ms, "
+                     "indexer top-k %.0f ms, mqa attention %.0f ms, householder %.0f ms\n",
+                     xp_mix_[0], xp_mix_[1], xp_mix_[2], xp_mix_[3], xp_mix_[4]);
+    if (xpre_chunks_)
+        std::fprintf(stderr,
+                     "nemochonk: read-ahead (opus 3): %zu chunks, %llu experts read ahead, %llu used (%.1f%%); "
+                     "%.0f ms reading ahead, then %.0f ms waiting for the card (NC_PROF)\n",
+                     xpre_chunks_, (unsigned long long) xpre_reads_, (unsigned long long) xpre_used_,
+                     xpre_reads_ ? 100.0 * (double) xpre_used_ / (double) xpre_reads_ : 0.0, xp_pre_, xp_wait_);
 }
 
 void NemoChonk::not_implemented(const char* what) const {
@@ -707,6 +718,7 @@ void NemoChonk::assign_scratch() {
 // r-step Householder recurrence and its epilogue, then the output projection — leaving the mixer's output in
 // ao_.  Single sequence only: step()'s multi-sequence rows are lot 6; the window's state snapshots are lot 8.
 void NemoChonk::run_householder(Block& B, int il, int n) {
+    prof_mark(-1);
     const int d = geo_.state, h = geo_.n_group, r = geo_.r, v = geo_.inner / h;
     const int cq = h * d, ck = r * h * d, cv = r * h * v;   // the q, k, v channel counts of the concat
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
@@ -792,6 +804,18 @@ void NemoChonk::run_householder(Block& B, int il, int n) {
     // poly_mixer_L0 correlated 1.0000 with Wo @ xn_[0:1536]).  The 4-arg form lets lin_raw quantize the
     // actual input, as run_dense_ffn's and run_moe's call sites already do.
     lin(B.attn_output, hh_gated_, ao_, n);
+    prof_mark(4);
+}
+
+// Opus 3 (NC_PROF_MIX=1, apart from NC_PROF so its runs stay comparable): the mixers' spans; the stream is
+// synchronized at each mark (a profiled run is slower).
+void NemoChonk::prof_mark(int slot) {
+    static const bool prof = [] { const char* v = std::getenv("NC_PROF_MIX"); return v && *v == '1'; }();
+    if (!prof) return;
+    ck(cudaStreamSynchronize(cs(st_)), "nemochonk: prof");
+    const auto now = std::chrono::steady_clock::now();
+    if (slot >= 0) xp_mix_[slot] += std::chrono::duration<double, std::milli>(now - xp_t_).count();
+    xp_t_ = now;
 }
 
 // The attention block's mixer on xn_ (the HC read, normed): the MQA projections (q per head, one shared k/v
@@ -801,6 +825,7 @@ void NemoChonk::run_householder(Block& B, int il, int n) {
 // positions, and the output projection — leaving the mixer's output in ao_.  Single sequence only, as
 // run_householder.
 void NemoChonk::run_mqa(Block& B, int il, int n) {
+    prof_mark(-1);
     const int64_t pos = pos_;
     const int n_kv = (int) (pos + n);
     const int hd = geo_.head_dim, nh = geo_.n_head;
@@ -833,6 +858,7 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
         // wrong vector (same size, wrong values).  The 4-arg form quantizes iq_norm_ itself.
         lin(B.idx_attn_q_b, iq_norm_, iq_q_, n);
         lin(B.idx_proj, xn_, iq_w_, n, xq_);
+        prof_mark(0);
         // Lot 9: the scores and the top-k go in chunks of rows.  A chunk's score buffer is `chunk * n_kv` floats at
         // most iq_score_rows_ (the buffer's capacity in floats, >= max_context so one row always fits), and a
         // launch scores at most that many (row, key) pairs: at 196K-256K positions a whole 1,024-row batch would be
@@ -847,7 +873,9 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
             const int m = std::min(chunk, n - c0);
             nc_idx_score(iq_q_ + (size_t) c0 * iheads * idim, iq_w_ + (size_t) c0 * iheads, B.idx_k, iq_score_, idim,
                          iheads, n_kv, m, w_scale, st_, pos + c0);
+            prof_mark(1);
             nc_idx_topk(iq_score_, n_kv, itopk, iq_sel_ + (size_t) c0 * itopk, m, st_);
+            prof_mark(2);
         }
         sel = iq_sel_;
         n_sel = itopk;
@@ -855,12 +883,15 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
 
     // 5. The MQA attention: dense below top_k positions, sparse on the selection past it.
     const float scale = 1.0f / std::sqrt((float) hd);
+    prof_mark(0);   // below top_k positions: the projections only (the mark above did not run)
     nc_mqa_attend(mq_q_, B.mqa_k, B.mqa_v, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_, true);
+    prof_mark(3);
 
     // 6. The output projection.  Lot 6 fix: mq_out_ (n_head*head_dim floats) is not xn_ — xq_ holds
     // Q8_1(xn_) (n_embd floats), and lin_raw would read w.n_in Q8_1 blocks from it (past the valid data
     // when w.n_in > n_embd).  The 4-arg form quantizes mq_out_ itself.
     lin(B.attn_output, mq_out_, ao_, n);
+    prof_mark(0);
 }
 
 // Lot 6 (logits parity protocol): write `words` floats from a device buffer to
@@ -1207,6 +1238,29 @@ void NemoChonk::ensure_cache_allocated() {
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "nemochonk: staging event");
             xstage_ev_[i] = ev;
         }
+        // NC_READ_AHEAD (Opus 3, see read_ahead): 0 off, 1 (the default) a block's worth of chunks, N > 1 N chunks.
+        // Allocated before the host tier, whose size leaves 6 GiB of RAM free counting this buffer.
+        {
+            size_t want = (size_t) geo_.n_expert;
+            if (const char* ra = std::getenv("NC_READ_AHEAD"); ra && *ra) {
+                const long long v = std::atoll(ra);
+                want = v <= 0 ? 0 : v == 1 ? (size_t) geo_.n_expert : std::min<size_t>((size_t) v, (size_t) geo_.n_expert);
+            }
+            if (want > 0) {
+                try {
+                    xpre_ = (uint8_t*) hmalloc(want * xchunk_bytes_, "the expert read-ahead buffer");
+                    xpre_chunks_ = want;
+                    xpre_slot_.assign((size_t) geo_.n_expert, -1);
+                    xl_touch_.assign(xmoe_blocks_.size() * (size_t) geo_.n_expert, 0);
+                    std::fprintf(stderr, "nemochonk: expert read-ahead (opus 3): %zu chunks (%zu MiB pinned RAM)\n", want,
+                                 (want * xchunk_bytes_) >> 20);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "nemochonk: expert read-ahead not allocated (%s): off\n", ex.what());
+                    xpre_ = nullptr;
+                    xpre_chunks_ = 0;
+                }
+            }
+        }
         // NC_HOST_CACHE_MIB: the host tier (see load_experts); never more than what leaves 6 GiB of RAM free
         if (const char* hm = std::getenv("NC_HOST_CACHE_MIB"); hm && *hm && std::atoll(hm) > 0) {
             size_t want = (size_t) std::atoll(hm) << 20;
@@ -1374,6 +1428,23 @@ void NemoChonk::load_experts(Block& B, int bi, const std::vector<int>& miss, con
             }
         }
     }
+    // The read-ahead's chunks (read_ahead): pre[i] holds miss[i]'s bytes already; copied to the card from there, or
+    // into the host chunk the tier admitted for it, instead of read from the file.
+    std::vector<const uint8_t*> pre(miss.size(), nullptr);
+    if (xpre_bi_ == bi)
+        for (size_t i = 0; i < miss.size(); ++i) {
+            if (from[i]) continue;
+            const int c = xpre_slot_[(size_t) miss[i]];
+            if (c < 0) continue;
+            pre[i] = xpre_ + (size_t) c * xchunk_bytes_;
+            ++xpre_used_;
+            if (!fill[i]) from[i] = pre[i];
+        }
+    // the bytes of miss[i] that from[i] does not hold yet, into dst
+    const auto bytes_of = [&](int worker, size_t i, uint8_t* dst) {
+        if (pre[i]) std::memcpy(dst, pre[i], bytes);
+        else read_expert(worker, B, miss[i], dst);
+    };
 #ifdef _WIN32
     if (xfile_.empty()) xfile_.assign((size_t) 64 * std::max<size_t>(1, gg_->paths().size()), nullptr);
 #endif
@@ -1381,7 +1452,7 @@ void NemoChonk::load_experts(Block& B, int bi, const std::vector<int>& miss, con
         for (size_t i = 0; i < miss.size(); ++i) {
             XSlot& S = xslots_[(size_t) slot[i]];
             if (!from[i] && fill[i]) {
-                read_expert(0, B, miss[i], fill[i]);
+                bytes_of(0, i, fill[i]);
                 from[i] = fill[i];
             }
             if (from[i]) {
@@ -1411,8 +1482,8 @@ void NemoChonk::load_experts(Block& B, int bi, const std::vector<int>& miss, con
         on_threads(w, [&](int t) {
             for (int i = t; i < m; i += w) {
                 const size_t j = g0 + (size_t) i;
-                if (from[j]) continue;   // the host tier holds it: nothing to read
-                read_expert(t, B, miss[j], fill[j] ? fill[j] : stage + (size_t) i * xchunk_bytes_);
+                if (from[j]) continue;   // the host tier or the read-ahead holds it: nothing to read
+                bytes_of(t, j, fill[j] ? fill[j] : stage + (size_t) i * xchunk_bytes_);
             }
         });
         for (int i = 0; i < m; ++i) {
@@ -1425,6 +1496,41 @@ void NemoChonk::load_experts(Block& B, int bi, const std::vector<int>& miss, con
         xstage_busy_[buf] = true;
         buf ^= 1;
     }
+}
+
+// Opus 3: reads ahead the experts of MoE block bi (B) that its last prompt batch touched and that neither the VRAM
+// cache nor the host tier holds, in expert order (the file's order), into xpre_ — called while the card still runs
+// the layers queued since the last MoE block, before this thread waits for the router's ids.  A prediction: an
+// expert the batch does not route to was read for nothing (the counters tell how often), one it routes to that was
+// not predicted is read by load_experts() as before.
+void NemoChonk::read_ahead(Block& B, int bi) {
+    xpre_bi_ = -1;
+    const size_t ne = (size_t) geo_.n_expert;
+    const uint8_t* touched = xl_touch_.data() + (size_t) bi * ne;
+    std::vector<int>& want = xpre_list_;
+    want.clear();
+    for (size_t e = 0; e < ne && want.size() < xpre_chunks_; ++e) {
+        const size_t key = (size_t) bi * ne + e;
+        if (!touched[e] || xmap_[key] >= 0 || (xhost_ && xhost_map_[key] >= 0)) continue;
+        want.push_back((int) e);
+    }
+    if (want.empty()) return;
+    std::fill(xpre_slot_.begin(), xpre_slot_.end(), -1);
+    for (size_t i = 0; i < want.size(); ++i) xpre_slot_[(size_t) want[i]] = (int) i;
+#ifdef _WIN32
+    if (xfile_.empty()) xfile_.assign((size_t) 64 * std::max<size_t>(1, gg_->paths().size()), nullptr);
+#endif
+    static const int read_cap = [] {
+        const char* v = std::getenv("NC_READ_THREADS");
+        return v && *v ? std::clamp(std::atoi(v), 1, 64) : 8;
+    }();
+    const int m = (int) want.size();
+    const int w = std::min(m, std::max(1, std::min(threads() > 0 ? threads() : 1, read_cap)));
+    on_threads(w, [&](int t) {
+        for (int i = t; i < m; i += w) read_expert(t, B, want[(size_t) i], xpre_ + (size_t) i * xchunk_bytes_);
+    });
+    xpre_bi_ = bi;
+    xpre_reads_ += (uint64_t) m;
 }
 
 // A host chunk for expert `key` (block index * n_expert + e): a free one, else the least-missed resident chunk not
@@ -1536,19 +1642,34 @@ void NemoChonk::gpu_routed_experts(Block& B, int il, int n) {
     static const bool prof = [] { const char* v = std::getenv("NC_PROF"); return v && *v == '1'; }();
     xprof_ = prof;
     PClock::time_point p0{}, p1{}, p2{}, p3{};
+    // Opus 3: the read-ahead, while the card runs what is queued (a prompt batch's calls only)
+    int bi = -1;
+    for (size_t i = 0; i < xmoe_blocks_.size(); ++i)
+        if (xmoe_blocks_[i] == il) { bi = (int) i; break; }
+    if (bi < 0) throw std::runtime_error("nemochonk: gpu_routed_experts on a block without a MoE");
+    const bool batch_call = xloader_ && xpre_ && n >= group_rows_;
+    if (batch_call) {
+        const PClock::time_point r0 = PClock::now();
+        read_ahead(B, bi);
+        if (prof) xp_pre_ += std::chrono::duration<double, std::milli>(PClock::now() - r0).count();
+    }
     if (prof) {
+        const PClock::time_point w0 = PClock::now();
         ck(cudaStreamSynchronize(cs(st_)), "nemochonk: prof");
         p0 = PClock::now();
+        if (batch_call) xp_wait_ += std::chrono::duration<double, std::milli>(p0 - w0).count();
     }
     // The router's selection down to pinned host memory for the cache lookup.
     ck(cudaMemcpyAsync(h_ids_, r_ids_, (size_t) rr * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
        "nemochonk: router ids to host");
     ck(cudaStreamSynchronize(cs(st_)), "nemochonk: router ids to host");
     if (prof) p1 = PClock::now();
-    int bi = -1;
-    for (size_t i = 0; i < xmoe_blocks_.size(); ++i)
-        if (xmoe_blocks_[i] == il) { bi = (int) i; break; }
-    if (bi < 0) throw std::runtime_error("nemochonk: gpu_routed_experts on a block without a MoE");
+    if (batch_call) {   // what this batch touches: the next batch's read-ahead for this block
+        uint8_t* touched = xl_touch_.data() + (size_t) bi * (size_t) ne;
+        std::fill(touched, touched + ne, (uint8_t) 0);
+        for (int p = 0; p < rr; ++p)
+            if (h_ids_[p] >= 0 && h_ids_[p] < ne) touched[h_ids_[p]] = 1;
+    }
     if (!xloader_) {
         // NC_LOADER=0: lot 5c's lookup, one expert at a time from the mapping
         for (int t = 0; t < n; ++t)
