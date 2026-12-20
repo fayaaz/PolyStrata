@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (477)
+## Switches you can turn on (478)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -186,6 +186,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_BASINKV_QSA_PREFILL` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_BATCH_DF2_K` | number | Mac | - |
 | `STRATA_METAL_BELL_CHUNK` | number | Mac | - |
 | `STRATA_METAL_BELL_FORCE` | on / off | Mac | [inkling.md](models/inkling.md) |
@@ -550,9 +551,9 @@ version made it the default.
 | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-12-01-community-rx-7900-xtx-flash-next-ista-mtp/README.md), [README.md](bench-results/2026-12-05-community-rx-7900-xtx-flash-next-coder-uncensored-mtp/README.md) |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
+| `STRATA_METAL_AGG_DEFER_GR` | on / off | Mac | - | - |
 | `STRATA_METAL_AGG_MPP_TG` | on / off | Mac | - | - |
 | `STRATA_METAL_AUTOTUNE` | text | Mac | - | [MAC.md](MAC.md) |
-| `STRATA_METAL_BASINKV_QSA_PREFILL` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_BELL` | on / off | Mac | - | - |
 | `STRATA_METAL_DEDUP_256` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_DENSE_I8_XCACHE` | text | Mac | - | [MAC.md](MAC.md) |

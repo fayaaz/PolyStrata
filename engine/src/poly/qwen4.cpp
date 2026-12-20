@@ -2167,12 +2167,15 @@ void Qwen4::alloc_caches() {
                     const int max_sel_blks = std::max(1, basin_stage_rows_ / cfg.block_size);
                     basin_qsa_sel_blks_ = (int32_t*) dmalloc((size_t) max_sel_blks * sizeof(int32_t),
                                                              "BasinKV QSA prefill selected blocks");
+                    std::fprintf(stderr,
+                                 "strata-poly: warning: STRATA_METAL_BASINKV_QSA_PREFILL is an experimental approximate prefill path "
+                                 "that can degrade long-context multi-key recall; prefer --kv nvfp4 for Qwen4 memory savings\n");
                 }
 #endif
                 std::fprintf(stderr, "strata-poly: Qwen4 BasinKV-QSA: trunk indexer resident (%d blocks x %d dim, ratio %d%s)\n",
                              max_qsa_blocks, idx_dim_,
                              std::max(1, cfg.block_size / min_idx_block),
-                             basin_qsa_sel_blks_ ? ", QSA-sparse prefill ON (STRATA_METAL_BASINKV_QSA_PREFILL=0 to disable)" : "");
+                             basin_qsa_sel_blks_ ? ", QSA-sparse prefill ON (opt-in)" : "");
             }
         }
     }

@@ -1148,16 +1148,17 @@ int main() {
 
     test_metal_cover_budget_shrink();
 
-    // 9. Engine::parse_metal_basinkv_qsa_prefill_env (default ON on Metal with explicit =0 rollback)
+    // 9. Engine::parse_metal_basinkv_qsa_prefill_env (default OFF / opt-in on Metal)
     {
-        for (const char* on_v :
-             {static_cast<const char*>(nullptr), "", "1", "on", "ON", "true", "TRUE", "yes", "YES", "auto", "Auto", "AUTO"}) {
-            require(Engine::parse_metal_basinkv_qsa_prefill_env(on_v),
-                    "STRATA_METAL_BASINKV_QSA_PREFILL unset/empty/truthy/auto must return true");
-        }
-        for (const char* off_v : {"0", "off", "OFF", "false", "False", "FALSE", "no", "NO"}) {
+        for (const char* off_v :
+             {static_cast<const char*>(nullptr), "", "0", "off", "OFF", "false", "False", "FALSE", "no", "NO", "auto",
+              "Auto", "AUTO"}) {
             require(!Engine::parse_metal_basinkv_qsa_prefill_env(off_v),
-                    "STRATA_METAL_BASINKV_QSA_PREFILL 0/off/false/no must return false");
+                    "STRATA_METAL_BASINKV_QSA_PREFILL unset/empty/0/off/false/no/auto must return false");
+        }
+        for (const char* on_v : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+            require(Engine::parse_metal_basinkv_qsa_prefill_env(on_v),
+                    "STRATA_METAL_BASINKV_QSA_PREFILL 1/on/true/yes must return true");
         }
         for (const char* bad_v : {"2", "maybe", "-1", " 1", "auto1", "on1"}) {
             bool threw = false;

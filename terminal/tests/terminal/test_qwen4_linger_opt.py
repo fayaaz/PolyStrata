@@ -886,8 +886,9 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             (Path(td) / "df2").mkdir()
             (Path(td) / "mm.gguf").write_bytes(b"GGUF")
             seen = set()
-            extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--trace",),
-                      ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"), ("--draft-vocab",))
+            extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--no-basinkv",),
+                      ("--trace",), ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"),
+                      ("--draft-vocab",))
             for ram_gb in (16, 24, 32, 48, 96):
                 for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
                     for extra in extras:
@@ -979,7 +980,40 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
 
             for mode in ("linger", "linger-batch2", "multi"):
                 args = dry_run(16, "--mode", mode)["args"]
-                self.assertEqual(P.flag_value(args, "--basinkv-pool-mib"), "384", mode)
+                self.assertEqual(P.flag_value(args, "--kv"), "nvfp4", mode)
+                self.assertNotIn("--basinkv", args, mode)
+                self.assertNotIn("--basinkv-pool-mib", args, mode)
+                self.assertNotIn("--kv-whole", args, mode)
+
+                args_no_bkv = dry_run(16, "--mode", mode, "--no-basinkv")["args"]
+                self.assertEqual(P.flag_value(args_no_bkv, "--kv"), "q8_0", mode)
+                self.assertNotIn("--basinkv", args_no_bkv, mode)
+
+            # Explicit --basinkv on 16 / 24 / 64 GB emits full BasinKV QSA flags and no --kv / --kv-whole
+            for ram_gb, exp_pool in ((16, "384"), (24, "512"), (64, "1024")):
+                for mode in ("linger", "multi"):
+                    with self.subTest(explicit_basinkv_ram_gb=ram_gb, mode=mode):
+                        args_bkv = dry_run(ram_gb, "--mode", mode, "--basinkv")["args"]
+                        self.assertIn("--basinkv", args_bkv)
+                        self.assertIn("--basinkv-qsa", args_bkv)
+                        self.assertEqual(P.flag_value(args_bkv, "--basinkv-index"), "sphere")
+                        self.assertEqual(P.flag_value(args_bkv, "--basinkv-kv-quant"), "wht_int4")
+                        self.assertEqual(P.flag_value(args_bkv, "--basinkv-hot-quant"), "q8_0")
+                        self.assertEqual(P.flag_value(args_bkv, "--basinkv-pool-mib"), exp_pool)
+                        self.assertNotIn("--kv", args_bkv)
+                        self.assertNotIn("--kv-whole", args_bkv)
+
+            # Long-context (<48 GB, CTX >= 32768) single / solo linger default to --kv nvfp4,
+            # while --no-basinkv falls back to --kv q8_0 and short contexts stay on --kv q8_0.
+            for mode_extra in (("--mode", "single", "--context", "32768"),
+                               ("--mode", "linger", "--batch", "1", "--context", "32768")):
+                a_long = dry_run(16, *mode_extra)["args"]
+                self.assertEqual(P.flag_value(a_long, "--kv"), "nvfp4", mode_extra)
+                self.assertNotIn("--basinkv", a_long, mode_extra)
+                a_long_q8 = dry_run(16, *mode_extra, "--no-basinkv")["args"]
+                self.assertEqual(P.flag_value(a_long_q8, "--kv"), "q8_0", mode_extra)
+                self.assertNotIn("--basinkv", a_long_q8, mode_extra)
+            self.assertEqual(P.flag_value(dry_run(16, "--mode", "single")["args"], "--kv"), "q8_0")
 
             # Explicit --reasoning-budget override remains opt-in and renders directly into config JSON
             cfg_budget = dry_run(16, "--mode", "linger", "--reasoning-budget", "2048")
@@ -1023,7 +1057,12 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                         self.assertNotIn("--prompt-batch", args)
                         self.assertNotIn("--defer-rank", args)
                         self.assertNotIn("--window", args)
-                    if tier["kv"] == "basinkv":
+                    if tier["kv"] == "nvfp4":
+                        self.assertEqual(P.flag_value(args, "--kv"), "nvfp4")
+                        self.assertEqual(P.flag_value(args, "--consensus-bias"), "0.8")
+                        self.assertNotIn("--basinkv", args)
+                        self.assertNotIn("--kv-whole", args)
+                    elif tier["kv"] == "basinkv":
                         self.assertIn("--basinkv", args)
                         self.assertIn("--basinkv-qsa", args)
                         self.assertEqual(P.flag_value(args, "--basinkv-index"), "sphere")
@@ -1034,7 +1073,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                         self.assertNotIn("--kv", args)
                         self.assertNotIn("--kv-whole", args)
                     else:
-                        self.assertEqual(P.flag_value(args, "--kv"), "q8_0")
+                        self.assertEqual(P.flag_value(args, "--kv"), tier["kv"])
                         self.assertEqual("--kv-whole" in args, bool(tier["kv_whole"]))
                         self.assertNotIn("--basinkv", args)
                     if tier["snap_dtype"] is not None:
@@ -1242,11 +1281,12 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertEqual(P.flag_value(a_b1, "--snap-dtype"), exp_snap)
                     self.assertEqual(cfg_b1["reasoning_budget_tokens"], exp_budget)
 
-            # --mode multi bug fix: <48 GB uses BasinKV + fp16 snapshots; >=48 GB stays on lossless --kv-whole --kv q8_0
-            # (unless explicit --basinkv is passed)
+            # --mode multi: <48 GB defaults to native --kv nvfp4 + fp16 snapshots; >=48 GB stays on lossless
+            # --kv-whole --kv q8_0 (unless explicit --basinkv is passed)
             for ram_gb in (16, 24, 36):
                 cfg_m_lo = dry_run(ram_gb, "--mode", "multi")
-                self.assertIn("--basinkv", cfg_m_lo["args"], ram_gb)
+                self.assertEqual(P.flag_value(cfg_m_lo["args"], "--kv"), "nvfp4", ram_gb)
+                self.assertNotIn("--basinkv", cfg_m_lo["args"], ram_gb)
                 self.assertEqual(P.flag_value(cfg_m_lo["args"], "--snap-dtype"), "fp16", ram_gb)
                 self.assertNotIn("--kv-whole", cfg_m_lo["args"], ram_gb)
             for ram_gb in (48, 64, 96, 256):
@@ -1260,6 +1300,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertEqual(cfg_m_hi["parallel"], 2, ram_gb)
             cfg_m_bkv = dry_run(64, "--mode", "multi", "--basinkv")
             self.assertIn("--basinkv", cfg_m_bkv["args"])
+            self.assertNotIn("--kv", cfg_m_bkv["args"])
             self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
             self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
 
@@ -1382,19 +1423,16 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--dense-requant"), "q4_k")
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--consensus-bias"), "0.8")
 
-            # Explicit --mode linger-batch2 on 16 GB still yields full 32K 2-slot BasinKV QSA (pool 384, conv 1024)
+            # Explicit --mode linger-batch2 on 16 GB yields full 32K 2-slot native NVFP4 KV (conv 1024)
             cfg_lb2 = dry_run(16, "--mode", "linger-batch2")
             a_lb2 = cfg_lb2["args"]
             self.assertEqual(P.flag_value(a_lb2, "--max-context"), "32768")
             self.assertEqual(cfg_lb2["parallel"], 2)
             self.assertEqual(cfg_lb2["max_active_decode"], 2)
             self.assertEqual(cfg_lb2["decode_quantum"], 8)
-            self.assertIn("--basinkv", a_lb2)
-            self.assertIn("--basinkv-qsa", a_lb2)
-            self.assertEqual(P.flag_value(a_lb2, "--basinkv-index"), "sphere")
-            self.assertEqual(P.flag_value(a_lb2, "--basinkv-kv-quant"), "wht_int4")
-            self.assertEqual(P.flag_value(a_lb2, "--basinkv-hot-quant"), "q8_0")
-            self.assertEqual(P.flag_value(a_lb2, "--basinkv-pool-mib"), "384")
+            self.assertEqual(P.flag_value(a_lb2, "--kv"), "nvfp4")
+            self.assertNotIn("--basinkv", a_lb2)
+            self.assertNotIn("--kv-whole", a_lb2)
             self.assertEqual(P.flag_value(a_lb2, "--conversation-cache-mib"), "1024")
             self.assertEqual(P.flag_value(a_lb2, "--batch-mtp"), "auto")
             self.assertEqual(P.flag_value(a_lb2, "--consensus-bias"), "0.8")
@@ -1410,7 +1448,52 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             cfg_multi = dry_run(16, "--mode", "multi")
             self.assertEqual(P.flag_value(cfg_multi["args"], "--max-context"), "32768")
             self.assertEqual(cfg_multi["parallel"], 2)
-            self.assertIn("--basinkv", cfg_multi["args"])
+            self.assertEqual(P.flag_value(cfg_multi["args"], "--kv"), "nvfp4")
+            self.assertNotIn("--basinkv", cfg_multi["args"])
+            self.assertNotIn("--kv-whole", cfg_multi["args"])
+
+            # Binary --help compatibility check for Metal --kv nvfp4:
+            # an older strata-poly without "nvfp4.*Apple Silicon Metal" falls back to --kv q8_0 with a warning,
+            # while a current binary advertising Metal nvfp4 keeps --kv nvfp4 cleanly.
+            old_stub = Path(td) / "strata-poly-old"
+            old_stub.write_text(
+                "#!/bin/sh\necho '  --kv fmt   nvfp4 (alias fp4, Qwen4 on CUDA SM80+)' >&2\nexit 2\n",
+                encoding="utf-8",
+            )
+            old_stub.chmod(0o755)
+            new_stub = Path(td) / "strata-poly-new"
+            new_stub.write_text(
+                "#!/bin/sh\necho '  --kv fmt   nvfp4 (alias fp4, Qwen4 on CUDA SM80+ and Apple Silicon Metal: native unrotated)' >&2\nexit 2\n",
+                encoding="utf-8",
+            )
+            new_stub.chmod(0o755)
+            env_base = {k: v for k, v in os.environ.items()
+                        if not k.startswith(("STRATA_", "POLYSTRATA_")) and k != "USE_DRAFT_VOCAB"}
+            env_base.update(POLYSTRATA_TEST_RAM_GB="16", POLYSTRATA_TEST_CHIP="Apple M4")
+            proc_old = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger"],
+                capture_output=True, text=True, check=True,
+                env={**env_base, "POLYSTRATA_BIN": str(old_stub)},
+            )
+            idx_old = proc_old.stdout.index("Config JSON (")
+            cfg_old = json.loads(proc_old.stdout[proc_old.stdout.index("\n", idx_old) + 1:].strip())
+            self.assertEqual(P.flag_value(cfg_old["args"], "--kv"), "q8_0")
+            self.assertIn("2-slot Q8_0 compact", proc_old.stdout)
+            self.assertNotIn("2-slot NVFP4 compact", proc_old.stdout)
+            self.assertIn("--kv nvfp4", proc_old.stderr)
+            self.assertIn("q8_0", proc_old.stderr)
+
+            proc_new = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger"],
+                capture_output=True, text=True, check=True,
+                env={**env_base, "POLYSTRATA_BIN": str(new_stub)},
+            )
+            idx_new = proc_new.stdout.index("Config JSON (")
+            cfg_new = json.loads(proc_new.stdout[proc_new.stdout.index("\n", idx_new) + 1:].strip())
+            self.assertEqual(P.flag_value(cfg_new["args"], "--kv"), "nvfp4")
+            self.assertNotIn("回退到 --kv q8_0", proc_new.stderr)
 
             # single-lossless (16 GB) and >=48 GB linger disable approximation flags while keeping lossless KV caches
             for ram_gb, extra, exp_conv, exp_sp in (

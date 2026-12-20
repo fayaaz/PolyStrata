@@ -426,8 +426,8 @@ def recommend_linger_tier(ram_gb: float) -> dict:
     """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
 
     All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
-    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 384 MiB, conv cache 512 MiB, fp16 snapshots)
-    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA (pool 512/768 MiB, conv cache 1024 MiB, fp16 snapshots)
+    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot native NVFP4 KV (--kv nvfp4, conv cache 512 MiB, fp16 snapshots)
+    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot native NVFP4 KV (--kv nvfp4, conv cache 1024 MiB, fp16 snapshots)
     - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
     - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
     """
@@ -480,9 +480,9 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "parallel": 2,
             "max_active_decode": 2,
             "decode_quantum": 8,
-            "kv": "basinkv",
+            "kv": "nvfp4",
             "kv_whole": False,
-            "basinkv_pool_mib": 512 if ram <= 24.0 else 768,
+            "basinkv_pool_mib": None,
             "lossless": False,
             "snap_dtype": "fp16",
             "shared_prefix_mib": 512,
@@ -499,9 +499,9 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "parallel": 2,
         "max_active_decode": 2,
         "decode_quantum": 8,
-        "kv": "basinkv",
+        "kv": "nvfp4",
         "kv_whole": False,
-        "basinkv_pool_mib": 384,
+        "basinkv_pool_mib": None,
         "lossless": False,
         "snap_dtype": "fp16",
         "shared_prefix_mib": 512,
@@ -554,7 +554,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     if isinstance(kv_max_bytes, (int, float)) and kv_max_bytes > 0:
         scale = (544.0 / 1024.0) if est.get("kv_format") == "fp16" else 1.0
         kv_q8_max_gb = (float(kv_max_bytes) * scale) / (1 << 30)
-    elif family in Q8_FAMILIES or family in BASINKV_FAMILIES:
+    elif family in Q8_FAMILIES or family in BASINKV_FAMILIES or family in NVFP4_FAMILIES:
         kv_q8_max_gb = (11.0 * 544.0 * context * slots) / 1e9
     else:
         kv_q8_max_gb = 0.0
@@ -615,12 +615,18 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
 
     kv_tight = (gpu_budget_gb > 0.0 and active_weights_gb > 0.0
                 and kv_q8_max_gb > max(0.5, gpu_budget_gb - active_weights_gb - 1.5))
-    use_basinkv = (family in BASINKV_FAMILIES) and (
+    want_sparse_kv = (
         (regime == "partial_cache" and (context >= 32768 or parallel >= 2))
         or (regime == "tight_fit" and parallel >= 2 and context >= 32768)
         or (regime == "all_cached" and kv_tight and context >= 65536)
     )
-    if use_basinkv and ram_gb > 0.0:
+    nvfp4_ok = (family in NVFP4_FAMILIES) and (not headers or kv_header_error(headers, "nvfp4") is None)
+    use_nvfp4 = nvfp4_ok and want_sparse_kv and ram_gb > 0.0
+    use_basinkv = (family in BASINKV_FAMILIES) and want_sparse_kv and not use_nvfp4
+    if use_nvfp4:
+        args += ["--kv", "nvfp4"]
+        reasons.append(f"native NVFP4 KV cache (576 B/cell, -47% vs Q8_0) for Qwen4 {regime} long/batch workload")
+    elif use_basinkv and ram_gb > 0.0:
         if ram_gb <= 18.0:
             pool_mib = 384 if parallel <= 2 else 480
         elif ram_gb <= 24.0:
@@ -636,7 +642,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--kv", "q8_0"]
         reasons.append("Q8_0 KV cache halves attention memory footprint")
 
-    if regime == "all_cached" and ram_gb >= 48.0 and not use_basinkv:
+    if regime == "all_cached" and ram_gb >= 48.0 and not use_basinkv and not use_nvfp4:
         args.append("--kv-whole")
         reasons.append("all_cached >=48 GB: --kv-whole pre-allocates KV in VRAM to preserve Metal ICB graph capture")
 

@@ -74,13 +74,13 @@ usage() {
 用法: ./run-qwen4.sh --model <模型目录或00001.gguf> [选项] [-- 额外透传给 strata-poly 的参数]
 
 内置模式 (--mode):
-  multi            [默认] 32K 多路长上下文最佳参数（<48 GB 自动启用 BasinKV Paged+CoW+Q8_0+QSA + fp16 快照；>=48 GB 保持无损 --kv-whole --kv q8_0 + 2路并发 + 共享前缀持久化 + 对话缓存）
+  multi            [默认] 32K 多路长上下文最佳参数（<48 GB 自动启用原生 --kv nvfp4 + fp16 快照，可用 --basinkv 切回 BasinKV 或 --no-basinkv 强制 q8_0；>=48 GB 保持无损 --kv-whole --kv q8_0 + 2路并发 + 共享前缀持久化 + 对话缓存）
   linger           Linger 按内存自动分档模式（全档位默认真多路并发，推荐一键启动；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
-                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路 BasinKV QSA（pool 384 MiB + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
-                     - 19–47 GB Mac (24/32/36 GB): 32K 2 路 BasinKV QSA（pool 512/768 MiB + fp16 快照 + 1024 MiB 对话缓存 + batch-mtp auto + consensus-bias 0.8，后台调用不阻塞前台）
+                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
+                     - 19–47 GB Mac (24/32/36 GB): 32K 2 路原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 1024 MiB 对话缓存 + batch-mtp auto + consensus-bias 0.8，后台调用不阻塞前台）
                      - 48–95 GB Mac (48/64 GB): 64K 4 路 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 2048 MiB 对话缓存 + 2048 MiB 共享前缀）
                      - >=96 GB Mac (96/128/256 GB): 128K 8 路旗舰 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 8192 MiB 对话缓存 + 8192 MiB 共享前缀 + decode_quantum=16 + 思考预算默认不限）
-  linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 384 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 --kv-whole --kv q8_0）
+  linger-batch2    强制 32K 双路防阻塞模式（<48 GB 用原生 --kv nvfp4 + fp16 快照；>=48 GB 用无损 --kv-whole --kv q8_0）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
   single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与默认 answer_room 动态回答预留）
 
@@ -109,8 +109,8 @@ usage() {
   --stage-fit / --no-stage-fit  启用或关闭专家暂存缓冲区自动定容（默认由引擎自动调优）
   --moe-agg / --no-moe-agg      启用或关闭跨批次专家聚合（默认由引擎自动调优）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
-  --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
-  --no-basinkv               显式关闭 BasinKV（即使在 <48 GB 多路或 >=32K 上下文下也使用稠密 Q8_0 KV）
+  --basinkv                  显式启用 BasinKV 稀疏 KV 卸载（覆盖 <48 GB 默认的 --kv nvfp4，也可在 >=48 GB Mac 上启用）
+  --no-basinkv               强制使用稠密 Q8_0 KV（在 <48 GB 多路或 >=32K 上下文下跳过默认的 --kv nvfp4 / BasinKV）
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
   --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录 strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
@@ -475,6 +475,13 @@ DECODE_QUANTUM="8"
 EFFECTIVE_MODE="$MODE"
 LINGER_TIER=""
 
+TIER_KV_LABEL="NVFP4"
+if [ "$FORCE_BASINKV" = "1" ]; then
+  TIER_KV_LABEL="BasinKV"
+elif [ "$DISABLE_BASINKV" = "1" ]; then
+  TIER_KV_LABEL="Q8_0"
+fi
+
 if [ "$MODE" = "linger" ]; then
   if [ "$RAM_GB" -ge 96 ]; then
     if [ "$SOLO_REQUESTED" = "1" ]; then
@@ -519,7 +526,7 @@ if [ "$MODE" = "linger" ]; then
       fi
     else
       EFFECTIVE_MODE="linger-batch2"
-      LINGER_TIER="24-36GB (32K 2-slot BasinKV)"
+      LINGER_TIER="24-36GB (32K 2-slot ${TIER_KV_LABEL})"
     fi
   else
     if [ "$SOLO_REQUESTED" = "1" ]; then
@@ -532,9 +539,9 @@ if [ "$MODE" = "linger" ]; then
     else
       EFFECTIVE_MODE="linger-compact-batch2"
       if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -gt 2 ]; then
-        LINGER_TIER="<=18GB (24K ${BATCH_OVERRIDE}-slot BasinKV compact, --batch ${BATCH_OVERRIDE} override)"
+        LINGER_TIER="<=18GB (24K ${BATCH_OVERRIDE}-slot ${TIER_KV_LABEL} compact, --batch ${BATCH_OVERRIDE} override)"
       else
-        LINGER_TIER="<=18GB (24K 2-slot BasinKV compact)"
+        LINGER_TIER="<=18GB (24K 2-slot ${TIER_KV_LABEL} compact)"
       fi
     fi
   fi
@@ -552,9 +559,9 @@ elif [ "$MODE" = "linger-batch2" ]; then
     EFFECTIVE_MODE="linger-lossless-batch2"
     LINGER_TIER=">=48GB (32K 2-slot lossless)"
   elif [ "$RAM_GB" -gt 18 ]; then
-    LINGER_TIER="24-36GB (32K 2-slot BasinKV)"
+    LINGER_TIER="24-36GB (32K 2-slot ${TIER_KV_LABEL})"
   else
-    LINGER_TIER="<=18GB (32K 2-slot BasinKV)"
+    LINGER_TIER="<=18GB (32K 2-slot ${TIER_KV_LABEL})"
   fi
 fi
 
@@ -647,10 +654,12 @@ if [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
   CTX="${CTX_OVERRIDE:-24576}"
   PARALLEL="${BATCH_OVERRIDE:-2}"
   ARGS+=("--max-context" "$CTX")
-  if [ "$DISABLE_BASINKV" = "1" ]; then
+  if [ "$FORCE_BASINKV" = "1" ]; then
+    append_basinkv_args "$(default_basinkv_pool_mib)"
+  elif [ "$DISABLE_BASINKV" = "1" ]; then
     ARGS+=("--kv" "q8_0")
   else
-    append_basinkv_args "$(default_basinkv_pool_mib)"
+    ARGS+=("--kv" "nvfp4")
   fi
   ARGS+=("--batch-mtp" "auto")
   if [ "$USE_PARTIAL_OPT" = "1" ]; then
@@ -664,12 +673,14 @@ elif [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ];
     PARALLEL="${BATCH_OVERRIDE:-2}"
   fi
   ARGS+=("--max-context" "$CTX")
-  if [ "$DISABLE_BASINKV" != "1" ] && { [ "$RAM_GB" -lt 48 ] || [ "$FORCE_BASINKV" = "1" ]; }; then
+  if [ "$FORCE_BASINKV" = "1" ]; then
     append_basinkv_args "$(default_basinkv_pool_mib)"
   elif [ "$RAM_GB" -ge 48 ]; then
     ARGS+=("--kv-whole" "--kv" "q8_0")
-  else
+  elif [ "$DISABLE_BASINKV" = "1" ]; then
     ARGS+=("--kv" "q8_0")
+  else
+    ARGS+=("--kv" "nvfp4")
   fi
   if [ "$PARALLEL" -gt 0 ]; then
     ARGS+=("--batch-mtp" "auto")
@@ -725,10 +736,12 @@ elif [ "$EFFECTIVE_MODE" = "linger" ]; then
     CTX="${CTX_OVERRIDE:-24576}"
   fi
   ARGS+=("--max-context" "$CTX")
-  if [ "$DISABLE_BASINKV" != "1" ] && { [ "$FORCE_BASINKV" = "1" ] || { [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; }; }; then
+  if [ "$FORCE_BASINKV" = "1" ]; then
     append_basinkv_args "$(default_basinkv_pool_mib)"
   elif [ "$RAM_GB" -ge 48 ]; then
     ARGS+=("--kv-whole" "--kv" "q8_0")
+  elif [ "$DISABLE_BASINKV" != "1" ] && [ "$CTX" -ge 32768 ]; then
+    ARGS+=("--kv" "nvfp4")
   else
     ARGS+=("--kv" "q8_0")
   fi
@@ -739,10 +752,12 @@ else
   # single | single-lossless
   CTX="${CTX_OVERRIDE:-16384}"
   ARGS+=("--max-context" "$CTX")
-  if [ "$DISABLE_BASINKV" != "1" ] && { [ "$FORCE_BASINKV" = "1" ] || { [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; }; }; then
+  if [ "$FORCE_BASINKV" = "1" ]; then
     append_basinkv_args "$(default_basinkv_pool_mib)"
   elif [ "$RAM_GB" -ge 48 ]; then
     ARGS+=("--kv-whole" "--kv" "q8_0")
+  elif [ "$DISABLE_BASINKV" != "1" ] && [ "$CTX" -ge 32768 ]; then
+    ARGS+=("--kv" "nvfp4")
   else
     ARGS+=("--kv" "q8_0")
   fi
@@ -787,15 +802,27 @@ if [ "$USE_TRACE_EVENTS" = "1" ]; then
   ARGS+=("--trace-events")
 fi
 
-# The paged BasinKV cold-block pool (--basinkv-pool-mib) is newer than some strata-poly builds. An engine that
-# does not list it in --help would stop at "unknown option", so drop the flag and run the static cold-block pool.
+# Check binary compatibility for newer engine flags (--basinkv-pool-mib and Metal --kv nvfp4).
+# Older strata-poly builds would reject them at startup, so fall back gracefully with a warning.
 if [ -x "$EXE_PATH" ]; then
+  ENGINE_HELP=""
   for i in "${!ARGS[@]}"; do
     if [ "${ARGS[$i]}" = "--basinkv-pool-mib" ]; then
-      ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
+      [ -n "$ENGINE_HELP" ] || ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
       if ! grep -q -- "--basinkv-pool-mib" <<<"$ENGINE_HELP"; then
         echo "注意: 这个 strata-poly 不支持 --basinkv-pool-mib，改用 BasinKV 静态冷块池（内存占用更高）" >&2
         ARGS=("${ARGS[@]:0:$i}" "${ARGS[@]:$((i + 2))}")
+      fi
+      break
+    fi
+  done
+  for i in "${!ARGS[@]}"; do
+    if [ "${ARGS[$i]}" = "--kv" ] && [ $((i + 1)) -lt "${#ARGS[@]}" ] && [ "${ARGS[$((i + 1))]}" = "nvfp4" ]; then
+      [ -n "$ENGINE_HELP" ] || ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
+      if ! grep -q -- "nvfp4.*Apple Silicon Metal" <<<"$ENGINE_HELP"; then
+        echo "注意: 这个 strata-poly 不支持 Metal 原生 --kv nvfp4，自动回退到 --kv q8_0" >&2
+        ARGS[$((i + 1))]="q8_0"
+        LINGER_TIER="${LINGER_TIER/NVFP4/Q8_0}"
       fi
       break
     fi

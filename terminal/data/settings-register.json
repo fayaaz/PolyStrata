@@ -22330,12 +22330,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:733",
-    "docs/MAC.md:740"
+    "docs/MAC.md:734",
+    "docs/MAC.md:737"
    ],
-   "status": "rollback",
+   "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Qwen4 QSA-sparse BasinKV prefill is on by default on Metal when --basinkv --basinkv-qsa is active (100% exact up to 4,096 tokens; 16 GiB Apple M4 at 64.8K tokens: 244.3 -> 387.0 tok/s, 8,710 -> 8,343 MiB peak RAM, 0 swapouts, 3/3 needle recall). Set 0 (or off/false/no) to restore exact dense BasinKV prefill.",
+   "note": "Qwen4 QSA-sparse BasinKV prefill is off by default on Metal because 8-probe block selection degrades multi-key recall on long contexts (NVIDIA RULER). Prefer --kv nvfp4 for Qwen4 memory savings; set 1 (or on/true/yes) only to opt in.",
    "retire_after": "",
    "retired_in": ""
   },

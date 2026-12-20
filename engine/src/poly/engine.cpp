@@ -9392,11 +9392,11 @@ void Engine::refresh_stage_uncached(size_t ram_avail, size_t ram_headroom) {
 }
 
 bool Engine::parse_metal_basinkv_qsa_prefill_env(const char* raw) {
-    if (!raw || !*raw) return true;
+    if (!raw || !*raw) return false;
     std::string s(raw);
     for (char& c : s) c = (char) std::tolower((unsigned char) c);
-    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
-    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+    if (s == "0" || s == "off" || s == "false" || s == "no" || s == "auto") return false;
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
     throw std::runtime_error(
         std::string("invalid STRATA_METAL_BASINKV_QSA_PREFILL (expected 0/1/on/off/auto): ") + raw);
 }

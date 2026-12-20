@@ -822,12 +822,13 @@ class Estimates(unittest.TestCase):
             self.assertIn('unavailable', why)
 
 
-def qwen4_header(draft=True, has_ple=True, key_len=256):
+def qwen4_header(draft=True, has_ple=True, key_len=256, n_head=16, n_kv=2):
     meta = {
         'general.architecture': 'qwen4exp',
         'qwen4exp.block_count': 41 if draft else 40,
         'qwen4exp.nextn_predict_layers': int(draft),
-        'qwen4exp.attention.head_count_kv': 2,
+        'qwen4exp.attention.head_count': n_head,
+        'qwen4exp.attention.head_count_kv': n_kv,
         'qwen4exp.attention.key_length': key_len,
         'qwen4exp.attention.value_length': key_len,
         'qwen4exp.ssm.state_size': 128,
@@ -958,14 +959,14 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         self.qwen4 = M.S.QWEN4_FAMILIES['qwen4']['models']
 
     def _plan(self, chip, ram_gb, family='qwen4', model='UD-IQ2_XS', *, context=8192, parallel=1,
-              draft=True, profile='lossless', model_spec=None, estimate=None, metal_memory='balanced'):
+              draft=True, profile='lossless', model_spec=None, headers=(), estimate=None, metal_memory='balanced'):
         if model_spec is None:
             model_spec = M.S.family_models(family)[model]
         return P.recommend_poly_args(
             {'chip': chip, 'ram_gb': ram_gb, 'perf_cores': 4},
             family=family, model=model, model_spec=model_spec,
             context=context, parallel=parallel, draft=draft, profile=profile,
-            estimate=estimate, metal_memory=metal_memory,
+            headers=headers, estimate=estimate, metal_memory=metal_memory,
         )
 
     def test_16gb_m1_and_m4_qwen4_ud_iq2_xs_matrix(self):
@@ -1017,14 +1018,11 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertNotIn('--ram-experts-mib', a1f)
                 self.assertNotIn('--cold-q2-lut', a1f)
 
-                # Batch=2 32K lossless -> switches from --kv q8_0 to BasinKV
+                # Batch=2 32K lossless -> switches from --kv q8_0 to native NVFP4 KV
                 p2 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2, profile='lossless')
                 a2 = p2['args']
-                self.assertIn('--basinkv', a2)
-                self.assertEqual(P.flag_value(a2, '--basinkv-index'), 'sphere')
-                self.assertEqual(P.flag_value(a2, '--basinkv-kv-quant'), 'wht_int4')
-                self.assertEqual(P.flag_value(a2, '--basinkv-hot-quant'), 'q8_0')
-                self.assertEqual(P.flag_value(a2, '--basinkv-pool-mib'), '384')
+                self.assertEqual(P.flag_value(a2, '--kv'), 'nvfp4')
+                self.assertFalse(any(tok.startswith('--basinkv') for tok in a2))
                 self.assertEqual(P.flag_value(a2, '--batch-mtp'), 'auto')
                 self.assertEqual(P.flag_value(a2, '--snap-dtype'), 'fp16')
                 self.assertEqual(P.flag_value(a2, '--shared-prefix-mib'), '1024')
@@ -1032,12 +1030,12 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertIn('--ple-direct', a2)
                 self.assertEqual(P.flag_value(a2, '--conversation-cache-min-free-mib'), '1024')
                 self.assertNotIn('--window', a2)
-                self.assertNotIn('--kv', a2)
 
-                # Batch=4 64K fast
+                # Batch=4 64K fast -> native NVFP4 KV + auto active-decode cap
                 p4 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=65536, parallel=4, profile='fast')
                 a4 = p4['args']
-                self.assertEqual(P.flag_value(a4, '--basinkv-pool-mib'), '480')
+                self.assertEqual(P.flag_value(a4, '--kv'), 'nvfp4')
+                self.assertFalse(any(tok.startswith('--basinkv') for tok in a4))
                 self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
                 self.assertEqual(P.flag_value(a4, '--cache-bias'), '1.0')
                 self.assertEqual(P.flag_value(a4, '--cache-bias-from-rank'), '2')
@@ -1056,9 +1054,11 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(p2['regime'], 'partial_cache')
                 self.assertEqual(P.flag_value(p2['args'], '--conversation-cache-min-free-mib'), '1536')
                 self.assertIn('--ple-direct', p2['args'])
-                self.assertEqual(P.flag_value(p2['args'], '--basinkv-pool-mib'), '512')
+                self.assertEqual(P.flag_value(p2['args'], '--kv'), 'nvfp4')
+                self.assertFalse(any(tok.startswith('--basinkv') for tok in p2['args']))
                 p4 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=4)
-                self.assertEqual(P.flag_value(p4['args'], '--basinkv-pool-mib'), '768')
+                self.assertEqual(P.flag_value(p4['args'], '--kv'), 'nvfp4')
+                self.assertFalse(any(tok.startswith('--basinkv') for tok in p4['args']))
                 self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
 
     def test_32gb_m1_pro_and_m4_all_cached_vs_tight_fit(self):
@@ -1077,9 +1077,56 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
                 big_batch = self._plan(chip, 32, 'qwen4', 'UD-Q4_K_XL', context=32768, parallel=2)
                 self.assertIn(big_batch['regime'], ('tight_fit', 'partial_cache'))
-                self.assertIn('--basinkv', big_batch['args'])
+                self.assertEqual(P.flag_value(big_batch['args'], '--kv'), 'nvfp4')
+                self.assertNotIn('--basinkv', big_batch['args'])
                 self.assertEqual(P.flag_value(big_batch['args'], '--batch-mtp'), 'auto')
                 self.assertEqual(P.flag_value(big_batch['args'], '--snap-dtype'), 'fp16')
+
+    def test_non_qwen4_basinkv_tiers_and_qwen4_nvfp4_header_fallback(self):
+        # Non-Qwen4 BASINKV_FAMILIES (e.g. qwen36) keep BasinKV + pool sizing (384/480/512/768/1024) unchanged.
+        for ram, model, par, ctx, exp_pool in (
+            (16, 'UD-Q2_K_XL', 2, 32768, '384'),
+            (16, 'UD-Q2_K_XL', 4, 65536, '480'),
+            (24, 'UD-Q2_K_XL', 2, 32768, '512'),
+            (24, 'UD-Q2_K_XL', 4, 32768, '768'),
+            (32, 'UD-Q4_K_M', 2, 32768, '768'),
+            (32, 'UD-Q4_K_M', 4, 32768, '1024'),
+        ):
+            with self.subTest(ram=ram, model=model, par=par, ctx=ctx):
+                p = self._plan('Apple M4', ram, 'qwen36', model, context=ctx, parallel=par)
+                a = p['args']
+                self.assertIn('--basinkv', a)
+                self.assertEqual(P.flag_value(a, '--basinkv-index'), 'sphere')
+                self.assertEqual(P.flag_value(a, '--basinkv-kv-quant'), 'wht_int4')
+                self.assertEqual(P.flag_value(a, '--basinkv-hot-quant'), 'q8_0')
+                self.assertEqual(P.flag_value(a, '--basinkv-pool-mib'), exp_pool)
+                self.assertNotIn('--kv', a)
+
+        # Qwen4 with valid header uses --kv nvfp4; incompatible header (head_dim=512) falls back cleanly.
+        p_ok = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2,
+                          headers=[qwen4_header(key_len=256)])
+        self.assertEqual(P.flag_value(p_ok['args'], '--kv'), 'nvfp4')
+        self.assertNotIn('--basinkv', p_ok['args'])
+
+        p_bad = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2,
+                           headers=[qwen4_header(key_len=512)])
+        self.assertNotEqual(P.flag_value(p_bad['args'], '--kv'), 'nvfp4')
+        self.assertNotIn('--kv', p_bad['args'])
+        self.assertIn('--basinkv', p_bad['args'])
+        self.assertEqual(P.flag_value(p_bad['args'], '--basinkv-pool-mib'), '384')
+
+        # >= 48 GB tight Qwen4 at 64K emits --kv nvfp4 WITHOUT --kv-whole.
+        p48_tight = self._plan('Apple M4 Max', 48, 'qwen4', 'UD-Q6_K_XL', context=65536, parallel=2)
+        self.assertEqual(p48_tight['regime'], 'tight_fit')
+        self.assertEqual(P.flag_value(p48_tight['args'], '--kv'), 'nvfp4')
+        self.assertNotIn('--kv-whole', p48_tight['args'])
+        self.assertNotIn('--basinkv', p48_tight['args'])
+
+        # NVFP4_FAMILIES variants (qwen4-gsq) also estimate KV bytes without an explicit estimate dict.
+        p_gsq = self._plan('Apple M4', 32, 'qwen4-gsq', 'IQ3_S', context=131072, parallel=4)
+        self.assertGreater(p_gsq['kv_q8_max_gb'], 0.0)
+        self.assertEqual(p_gsq['regime'], 'tight_fit')
+        self.assertEqual(P.flag_value(p_gsq['args'], '--kv'), 'nvfp4')
 
     def test_36gb_and_48gb_m4_pro_max(self):
         # 36 GB + UD-Q3_K_XL: all_cached; 48 GB + UD-Q4_K_XL: all_cached without --ple-direct or fast distortion
@@ -1180,28 +1227,30 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         info = {'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4}
         spec = self.qwen4['UD-IQ2_XS']
 
-        # Explicit --kv fp16 suppresses auto --basinkv* and --kv q8_0; explicit --window / min-free / --ple-mmap win.
-        cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--kv', 'fp16',
-                        '--window', '4', '--conversation-cache-min-free-mib', '2048', '--ple-mmap']}
-        P.apply_auto_profile(
-            cfg, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
-            model_spec=spec, context=32768, parallel=2,
-        )
-        self.assertEqual(P.flag_value(cfg['args'], '--kv'), 'fp16')
-        self.assertEqual(cfg['args'].count('--kv'), 1)
-        self.assertFalse(any(tok.startswith('--basinkv') for tok in cfg['args']))
-        self.assertEqual(P.flag_value(cfg['args'], '--window'), '4')
-        self.assertEqual(P.flag_value(cfg['args'], '--conversation-cache-min-free-mib'), '2048')
-        self.assertNotIn('--ple-direct', cfg['args'])
-        self.assertIn('--defer-rank', cfg['args'])
+        # Explicit --kv fp16 or --kv q8_0 suppresses auto --kv nvfp4 / --basinkv*; explicit --window / min-free / --ple-mmap win.
+        for user_kv in ('fp16', 'q8_0'):
+            cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--kv', user_kv,
+                            '--window', '4', '--conversation-cache-min-free-mib', '2048', '--ple-mmap']}
+            P.apply_auto_profile(
+                cfg, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+                model_spec=spec, context=32768, parallel=2,
+            )
+            self.assertEqual(P.flag_value(cfg['args'], '--kv'), user_kv)
+            self.assertEqual(cfg['args'].count('--kv'), 1)
+            self.assertFalse(any(tok.startswith('--basinkv') for tok in cfg['args']))
+            self.assertEqual(P.flag_value(cfg['args'], '--window'), '4')
+            self.assertEqual(P.flag_value(cfg['args'], '--conversation-cache-min-free-mib'), '2048')
+            self.assertNotIn('--ple-direct', cfg['args'])
+            self.assertIn('--defer-rank', cfg['args'])
 
-        # Explicit --basinkv already present suppresses auto --kv q8_0
-        cfg_bkv = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--basinkv']}
-        P.apply_auto_profile(
-            cfg_bkv, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
-            model_spec=spec, context=8192, parallel=1,
-        )
-        self.assertNotIn('--kv', cfg_bkv['args'])
+        # Explicit --basinkv already present suppresses auto --kv q8_0 and auto --kv nvfp4
+        for ctx, par in ((8192, 1), (32768, 2)):
+            cfg_bkv = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--basinkv']}
+            P.apply_auto_profile(
+                cfg_bkv, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+                model_spec=spec, context=ctx, parallel=par,
+            )
+            self.assertNotIn('--kv', cfg_bkv['args'])
 
         # Saved poly_profile='fast' persists on rerun, unless overridden by --poly-profile lossless
         cfg_fast = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
@@ -1292,26 +1341,27 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         P.report_plan(plan, lines.append)
         joined = '\n'.join(lines)
         self.assertNotIn('--basinkv', joined)
+        self.assertNotIn('--kv nvfp4', joined)
 
     def test_recommend_linger_tier_boundaries(self):
         t16 = P.recommend_linger_tier(16)
         self.assertEqual((t16['tier'], t16['mode'], t16['context'], t16['parallel'], t16['kv'],
                           t16['basinkv_pool_mib'], t16['snap_dtype'], t16['conversation_cache_mib'],
                           t16['shared_prefix_mib'], t16['min_free_mib'], t16['swap_adaptive']),
-                         ('<=18GB', 'linger-compact-batch2', 24576, 2, 'basinkv', 384, 'fp16', 512, 512, 1024, True))
+                         ('<=18GB', 'linger-compact-batch2', 24576, 2, 'nvfp4', None, 'fp16', 512, 512, 1024, True))
         t18 = P.recommend_linger_tier(18)
-        self.assertEqual((t18['tier'], t18['mode'], t18['parallel'], t18['basinkv_pool_mib'], t18['min_free_mib'],
-                          t18['swap_adaptive']),
-                         ('<=18GB', 'linger-compact-batch2', 2, 384, 1152, True))
+        self.assertEqual((t18['tier'], t18['mode'], t18['parallel'], t18['kv'], t18['basinkv_pool_mib'],
+                          t18['min_free_mib'], t18['swap_adaptive']),
+                         ('<=18GB', 'linger-compact-batch2', 2, 'nvfp4', None, 1152, True))
 
         t24 = P.recommend_linger_tier(24)
         self.assertEqual((t24['tier'], t24['mode'], t24['context'], t24['parallel'], t24['kv'],
                           t24['basinkv_pool_mib'], t24['snap_dtype'], t24['shared_prefix_mib'], t24['min_free_mib'],
                           t24['swap_adaptive']),
-                         ('24-36GB', 'linger-batch2', 32768, 2, 'basinkv', 512, 'fp16', 512, 1536, True))
+                         ('24-36GB', 'linger-batch2', 32768, 2, 'nvfp4', None, 'fp16', 512, 1536, True))
         t32 = P.recommend_linger_tier(32)
-        self.assertEqual((t32['tier'], t32['basinkv_pool_mib'], t32['min_free_mib'], t32['swap_adaptive']),
-                         ('24-36GB', 768, 2560, False))
+        self.assertEqual((t32['tier'], t32['kv'], t32['basinkv_pool_mib'], t32['min_free_mib'], t32['swap_adaptive']),
+                         ('24-36GB', 'nvfp4', None, 2560, False))
 
         for ram in (48, 64):
             t = P.recommend_linger_tier(ram)

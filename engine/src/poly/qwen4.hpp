@@ -801,8 +801,8 @@ private:
     // planes live inside BasinKvPool so background selection across layers never aliases)
     float* basin_qsa_buf_ = nullptr;   ///< [max_context / min_idx_block] one QSA score per index block, device (st_ only)
     int basin_bscore_blocks_ = 0;
-    float* basin_qsa_probe_q_ = nullptr;       ///< [8, idx_heads_, idx_dim_] QSA-sparse BasinKV prefill probes (Metal default-on)
-    float* basin_qsa_probe_scores_ = nullptr;  ///< [8, max_qsa_blocks] QSA-sparse BasinKV prefill scores (Metal default-on)
+    float* basin_qsa_probe_q_ = nullptr;       ///< [8, idx_heads_, idx_dim_] opt-in QSA-sparse BasinKV prefill probes
+    float* basin_qsa_probe_scores_ = nullptr;  ///< [8, max_qsa_blocks] opt-in QSA-sparse BasinKV prefill scores
     int32_t* basin_qsa_sel_blks_ = nullptr;    ///< [basin_stage_rows_ / block_size] selected past block IDs (device)
     int basin_qsa_max_blocks_ = 0;
 
