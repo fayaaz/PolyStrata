@@ -346,9 +346,9 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
-from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, MISTRAL_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
-                            InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
+                            InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call, mistral_forced_call,
                             parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
@@ -8198,6 +8198,8 @@ class Service:
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
+        elif self.call_format == "mistral":
+            self._force_text = mistral_forced_call
         self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
                         else "qwen4" if self.qwen4 else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
@@ -8241,6 +8243,7 @@ class Service:
                 "dsml": ("<" + DSML + "tool_calls>", "<" + DSML + "invoke", DSML),
                 "lfm2": (LFM2_CALL,),
                 "inkling": ("<|content_invoke_tool_json|>",),
+                "mistral": (MISTRAL_CALL,),
             }.get(self.call_format, (CALL_START,))
         ban_ids = []
         for marker in tool_openers:

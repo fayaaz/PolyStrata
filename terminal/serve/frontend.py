@@ -211,6 +211,27 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if "[AVAILABLE_TOOLS]" in self.source and "[TOOL_CALLS]" in self.source:
+            # NemoChonk / Mistral Tekken v15 (serve/nemochonk_dialect.py): tools arrive as OpenAI tool objects
+            oai_tools = [{"type": "function", "function": t} for t in tools]
+            m_tool_prompt = render([user], oai_tools)
+
+            def mistral_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "",
+                                   "tool_calls": [{"id": f"call_{i}", "function": call} for i, call in enumerate(calls)]}]
+                messages += [{"role": "tool", "tool_call_id": f"call_{i}", "content": f"strata_caps_result_{i}"}
+                             for i in range(count)] + [user]
+                prompt = render(messages, oai_tools)
+                return all(f"[TOOL_CALLS]strata_caps_call_{i}[ARGS]" in prompt
+                           and f"strata_caps_arg_{i}" in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+
+            return {"supports_tools": all(s in m_tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "[AVAILABLE_TOOLS]")),
+                    "supports_tool_calls": mistral_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": mistral_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, oai_tools)}
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
                 "supports_tool_calls": calls_supported(1),
@@ -2560,6 +2581,103 @@ def parse_lfm2_tool_calls(body: str, schema: dict | None = None) -> list[ToolCal
     return calls
 
 
+# NemoChonk / Mistral Tekken v15 writes each call as `[TOOL_CALLS]NAME[ARGS]{...}` (chat_template.jinja,
+# InstructTokenizerV15).  There is no closing tag after the JSON arguments: the JSON object closes itself by balanced
+# braces outside strings, and parallel calls follow back-to-back (`[TOOL_CALLS]f1[ARGS]{...}[TOOL_CALLS]f2[ARGS]{...}`).
+MISTRAL_CALL, MISTRAL_ARGS = "[TOOL_CALLS]", "[ARGS]"
+
+
+def _json_object_end(s: str, start: int) -> int:
+    """Index right after the balanced JSON object `{...}` starting at `s[start]`, or -1 while it is still open."""
+    if start >= len(s) or s[start] != "{":
+        return -1
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(s)):
+        c = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def mistral_call_name(text: str) -> str | None:
+    """A Mistral v15 call's name once `NAME[ARGS]{` (or a back-to-back `[TOOL_CALLS]`) has arrived, else None."""
+    at = text.find(MISTRAL_ARGS)
+    if at < 0:
+        return None
+    name = text[:at].strip()
+    if not name:
+        return None
+    rest = text[at + len(MISTRAL_ARGS):].lstrip()
+    if not rest:
+        return None
+    if rest.startswith("{") or rest.startswith(MISTRAL_CALL):
+        return name
+    return None
+
+
+def mistral_call_end(text: str) -> int:
+    """Where a Mistral v15 call's body (`NAME[ARGS]{...}`) ends: right after the JSON object's closing `}`,
+    or at the start of a back-to-back `[TOOL_CALLS]` for an empty-args call.  -1: not complete yet."""
+    at = text.find(MISTRAL_ARGS)
+    if at < 0:
+        return -1
+    pos = at + len(MISTRAL_ARGS)
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text):
+        return -1
+    if text[pos] == "{":
+        return _json_object_end(text, pos)
+    if text.startswith(MISTRAL_CALL, pos):
+        return pos
+    return -1
+
+
+def parse_mistral_tool_call(body: str, schema: dict | None = None) -> list[ToolCall]:
+    """`NAME[ARGS]{...}` -> [ToolCall], or [] if malformed (so OutputParser returns the raw text as content)."""
+    name, sep, rest = body.partition(MISTRAL_ARGS)
+    name = name.strip()
+    if not sep or not name:
+        return []
+    raw_args = rest.strip()
+    if not raw_args:
+        return [ToolCall(name=name, arguments={})]
+    try:
+        args = json.loads(raw_args)
+    except ValueError:
+        try:
+            args = lenient_json(raw_args)
+        except (ValueError, RecursionError):
+            return []
+    if not isinstance(args, dict):
+        return []
+    return [ToolCall(name=name, arguments=args)]
+
+
+def mistral_forced_call(force: str | None) -> str | None:
+    """forced_call()'s opening of a call, in Mistral Tekken v15's spelling (`[TOOL_CALLS]` or `[TOOL_CALLS]NAME[ARGS]`)."""
+    if not force:
+        return None
+    if FUNC_START in force:
+        name = force.partition(FUNC_START)[2].partition(">")[0].strip()
+        if name:
+            return MISTRAL_CALL + name + MISTRAL_ARGS
+    return MISTRAL_CALL
+
+
 def gemma_model_turn(prompt: str, thinking: bool) -> str:
     """Gemma's template opens no turn for the model after an answer that came with text, tool calls and their
     results: the prompt ends on that closed turn and, with thinking on, on a thought opened outside any turn.  This
@@ -2597,11 +2715,13 @@ class OutputParser:
         self.whole = {"glm": (glm_call_name, glm_call_end, parse_glm_tool_call),
                       "gemma": (gemma_call_name, gemma_call_end, parse_gemma_tool_call),
                       "dsml": (dsml_call_name, dsml_call_end, parse_dsml_tool_call),
-                      "lfm2": (lfm2_call_name, lfm2_call_end, parse_lfm2_tool_calls)}.get(call_format)
+                      "lfm2": (lfm2_call_name, lfm2_call_end, parse_lfm2_tool_calls),
+                      "mistral": (mistral_call_name, mistral_call_end, parse_mistral_tool_call)}.get(call_format)
         self.call_start, self.call_stop = {"gemma": (GEMMA_CALL, GEMMA_CALL_END),
                                            "dsml": (DSML_INVOKE, DSML_INVOKE_END),
-                                           "lfm2": (LFM2_CALL, LFM2_CALL_END)}.get(call_format,
-                                                                                   (CALL_START, CALL_END))
+                                           "lfm2": (LFM2_CALL, LFM2_CALL_END),
+                                           "mistral": (MISTRAL_CALL, "")}.get(call_format,
+                                                                              (CALL_START, CALL_END))
         # tags around the calls that are neither a call nor content (DeepSeek V4's block of calls; Gemma's stray control tokens)
         self.call_format = call_format
         self.noise = DSML_BLOCK if call_format == "dsml" else GEMMA_NOISE if call_format == "gemma" else ()
@@ -3457,7 +3577,7 @@ class OutputParser:
 
     def fast_path_ok(self, field: str) -> bool:
         """True when OutputParser is in clean plain streaming mode for `field` ('content' or 'reasoning_content')."""
-        if type(self) is not OutputParser or self._held or self.buf or self.pending:
+        if type(self) is not OutputParser or self._held or self.buf or self.pending or self._square_tags:
             return False
         if field == "reasoning_content":
             return self.state == "reasoning" and not self._think_lead
@@ -3887,18 +4007,58 @@ class OutputParser:
             elif self.whole:
                 # the call is announced when its name is complete; its arguments follow whole when it ends
                 name_of, end_of, parse = self.whole
+                if self.call_format == "mistral":
+                    # Prose mentioning `[TOOL_CALLS]` without a valid `NAME[ARGS]{...}` call is content, not a call
+                    at_args = self.buf.find(MISTRAL_ARGS)
+                    if at_args < 0:
+                        bad_mistral = (
+                            "\n" in self.buf
+                            or "\t" in self.buf
+                            or len(self.buf) > 256
+                            or " " in self.buf.lstrip(" ")
+                            or MISTRAL_CALL in self.buf
+                        )
+                    else:
+                        head_name = self.buf[:at_args].strip()
+                        after_args = self.buf[at_args + len(MISTRAL_ARGS):].lstrip()
+                        bad_mistral = (
+                            not head_name
+                            or any(c.isspace() for c in head_name)
+                            or (bool(after_args) and not after_args.startswith("{")
+                                and not after_args.startswith(MISTRAL_CALL)
+                                and not MISTRAL_CALL.startswith(after_args))
+                        )
+                    if bad_mistral:
+                        out.append(Event("content", self._track(self.call_start)))
+                        self.state, self.lead = "content", False
+                        continue
                 if self.stream_tools and self.scall is None:
                     name = name_of(self.buf)
                     if name is not None:
-                        self.scall = ToolCall(name=name, arguments={})
-                        out.append(Event("tool_start", call=self.scall))
+                        resolved = self.aliases.get(name, name) if self.call_format == "mistral" else name
+                        if self.call_format != "mistral" or self._callable(resolved):
+                            self.scall = ToolCall(name=resolved, arguments={})
+                            out.append(Event("tool_start", call=self.scall))
                 i = end_of(self.buf)
                 if i < 0:
                     return out
+                raw_name = name_of(self.buf)
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(self.call_stop):]
-                calls = parse(body, self.schemas.get(name_of(body + self.call_stop)))
+                resolved_name = self.aliases.get(raw_name, raw_name) if (self.call_format == "mistral" and raw_name) else raw_name
+                if self.call_format == "mistral" and (not resolved_name or not self._callable(resolved_name)):
+                    if raw_name and (self.schemas or self.declared_only):
+                        self.unread += 1
+                        if len(self.unread_names) < 5:
+                            self.unread_names.append(raw_name[:80])
+                    out.append(Event("content", self._track(self.call_start + body + self.call_stop)))
+                    self._reset_scan()
+                    self.state, self.lead = "content", False
+                    continue
+                calls = parse(body, self.schemas.get(resolved_name))
                 calls = calls if isinstance(calls, list) else [calls]     # LFM2's block holds a list of calls
+                if self.call_format == "mistral" and calls:
+                    calls[0].name = resolved_name
                 if not calls:                                             # nothing a call can be made of
                     out.append(Event("content", self._track(self.call_start + body + self.call_stop)))
                 elif self.scall is not None:
@@ -3907,7 +4067,7 @@ class OutputParser:
                                      call=self.scall))
                 out.extend(Event("tool_call", call=call) for call in calls)
                 self._reset_scan()
-                self.state, self.lead = "content", True
+                self.state, self.lead = "content", bool(calls)
             elif self.state == "invoke":
                 # #5969 (recover): `<invoke name="T">` + `<parameter name="K">V</parameter>` ... `</invoke>`, its
                 # `</tool_call>` after it or left out at the end of the output: read in the template's form; a body that
