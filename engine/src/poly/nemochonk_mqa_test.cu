@@ -64,6 +64,14 @@ void set_mqa_tile(bool on) {
 #endif
 }
 
+void set_idx_tile(bool on) {
+#ifdef _WIN32
+    _putenv_s("NC_IDX_TILE", on ? "1" : "0");
+#else
+    setenv("NC_IDX_TILE", on ? "1" : "0", 1);
+#endif
+}
+
 // sel fill modes: 0 = a clean top-k-like row (random, sorted, deduped, -1 padding); 1 = a mix of valid
 // entries, -1, past-n_kv entries and entries after the token's position (future keys, dropped only under
 // causal_sel); 2 = all -1 (every key invalid: the output must be +0.0f on both paths).
@@ -145,6 +153,118 @@ int test_mqa_bitexact(std::mt19937& rng, int dim, int n_head, int n_kv, int rows
     return bad ? 1 : 0;
 }
 
+int test_kv_q8(std::mt19937& rng) {
+    // Verify store_q8 + nc_mqa_attend_q8 (scalar vs tiled bit-exact, and vs FP32 within Q8_0 tolerance)
+    // and store_q8 + nc_idx_score_q8 (scalar vs tiled bit-exact, and vs FP32 within Q8_0 tolerance).
+    int fails = 0;
+    const int dim = 256, n_head = 16, n_kv = 256, rows = 16;
+    const int64_t pos = 100;
+    const float scale = 1.0f / std::sqrt((float) dim);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> hq((size_t) rows * n_head * dim), hk((size_t) n_kv * dim), hv((size_t) n_kv * dim);
+    for (float& x : hq) x = dist(rng);
+    for (float& x : hk) x = dist(rng);
+    for (float& x : hv) x = dist(rng);
+
+    float *dq = nullptr, *dk = nullptr, *dv = nullptr, *do_f32 = nullptr, *do_q8_s = nullptr, *do_q8_t = nullptr;
+    int8_t *dk_q8 = nullptr, *dv_q8 = nullptr;
+    uint16_t *dk_s = nullptr, *dv_s = nullptr;
+    const size_t qbytes = hq.size() * sizeof(float), kbytes = hk.size() * sizeof(float);
+    ck(cudaMalloc(&dq, qbytes), "malloc dq");
+    ck(cudaMalloc(&dk, kbytes), "malloc dk");
+    ck(cudaMalloc(&dv, kbytes), "malloc dv");
+    ck(cudaMalloc(&do_f32, qbytes), "malloc do_f32");
+    ck(cudaMalloc(&do_q8_s, qbytes), "malloc do_q8_s");
+    ck(cudaMalloc(&do_q8_t, qbytes), "malloc do_q8_t");
+    ck(cudaMalloc(&dk_q8, hk.size()), "malloc dk_q8");
+    ck(cudaMalloc(&dv_q8, hv.size()), "malloc dv_q8");
+    ck(cudaMalloc(&dk_s, (hk.size() / 32) * sizeof(uint16_t)), "malloc dk_s");
+    ck(cudaMalloc(&dv_s, (hv.size() / 32) * sizeof(uint16_t)), "malloc dv_s");
+    ck(cudaMemcpy(dq, hq.data(), qbytes, cudaMemcpyHostToDevice), "h2d q");
+    ck(cudaMemcpy(dk, hk.data(), kbytes, cudaMemcpyHostToDevice), "h2d k");
+    ck(cudaMemcpy(dv, hv.data(), kbytes, cudaMemcpyHostToDevice), "h2d v");
+
+    strata::poly::store_q8(dk, dk_q8, dk_s, dim, 0, n_kv, nullptr);
+    strata::poly::store_q8(dv, dv_q8, dv_s, dim, 0, n_kv, nullptr);
+
+    set_mqa_tile(false);
+    strata::poly::nc_mqa_attend(dq, dk, dv, nullptr, 0, do_f32, dim, n_head, n_kv, scale, pos, rows, nullptr, true);
+    strata::poly::nc_mqa_attend_q8(dq, dk_q8, dk_s, dv_q8, dv_s, nullptr, 0, do_q8_s, dim, n_head, n_kv, scale, pos,
+                                   rows, nullptr, true);
+    set_mqa_tile(true);
+    strata::poly::nc_mqa_attend_q8(dq, dk_q8, dk_s, dv_q8, dv_s, nullptr, 0, do_q8_t, dim, n_head, n_kv, scale, pos,
+                                   rows, nullptr, true);
+    ck(cudaDeviceSynchronize(), "sync mqa q8");
+
+    std::vector<float> f32(hq.size()), q8s(hq.size()), q8t(hq.size());
+    ck(cudaMemcpy(f32.data(), do_f32, qbytes, cudaMemcpyDeviceToHost), "d2h f32");
+    ck(cudaMemcpy(q8s.data(), do_q8_s, qbytes, cudaMemcpyDeviceToHost), "d2h q8s");
+    ck(cudaMemcpy(q8t.data(), do_q8_t, qbytes, cudaMemcpyDeviceToHost), "d2h q8t");
+    int bit_diff = 0;
+    float max_err = 0.0f;
+    for (size_t i = 0; i < hq.size(); ++i) {
+        if (std::memcmp(&q8s[i], &q8t[i], sizeof(float)) != 0) ++bit_diff;
+        max_err = std::max(max_err, std::fabs(f32[i] - q8t[i]));
+    }
+    const bool mqa_ok = (bit_diff == 0) && (max_err < 0.02f);
+    std::fprintf(stderr, "  mqa_q8 (256x16, n_kv=256, rows=16): scalar-vs-tiled bit_diff=%d max_err_vs_f32=%.6f %s\n",
+                 bit_diff, max_err, mqa_ok ? "OK" : "FAIL");
+    if (!mqa_ok) ++fails;
+
+    free_dev(dq); free_dev(dk); free_dev(dv); free_dev(do_f32); free_dev(do_q8_s); free_dev(do_q8_t);
+    free_dev(dk_q8); free_dev(dv_q8); free_dev(dk_s); free_dev(dv_s);
+
+    // Indexer Q8_0: dim=128, heads=4, n_kv=128, rows=16
+    const int idim = 128, iheads = 4, inkv = 128, irows = 16;
+    const float w_scale = 1.0f / std::sqrt((float) idim * (float) iheads);
+    std::vector<float> hiq((size_t) irows * iheads * idim), hiw((size_t) irows * iheads), hik((size_t) inkv * idim);
+    for (float& x : hiq) x = dist(rng);
+    for (float& x : hiw) x = dist(rng);
+    for (float& x : hik) x = dist(rng);
+    float *diq = nullptr, *diw = nullptr, *dik = nullptr, *ds_f32 = nullptr, *ds_q8_s = nullptr, *ds_q8_t = nullptr;
+    int8_t* dik_q8 = nullptr; uint16_t* dik_s = nullptr;
+    const size_t sbytes = (size_t) irows * inkv * sizeof(float);
+    ck(cudaMalloc(&diq, hiq.size() * sizeof(float)), "malloc diq");
+    ck(cudaMalloc(&diw, hiw.size() * sizeof(float)), "malloc diw");
+    ck(cudaMalloc(&dik, hik.size() * sizeof(float)), "malloc dik");
+    ck(cudaMalloc(&ds_f32, sbytes), "malloc ds_f32");
+    ck(cudaMalloc(&ds_q8_s, sbytes), "malloc ds_q8_s");
+    ck(cudaMalloc(&ds_q8_t, sbytes), "malloc ds_q8_t");
+    ck(cudaMalloc(&dik_q8, hik.size()), "malloc dik_q8");
+    ck(cudaMalloc(&dik_s, (hik.size() / 32) * sizeof(uint16_t)), "malloc dik_s");
+    ck(cudaMemcpy(diq, hiq.data(), hiq.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d iq");
+    ck(cudaMemcpy(diw, hiw.data(), hiw.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d iw");
+    ck(cudaMemcpy(dik, hik.data(), hik.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d ik");
+
+    strata::poly::store_q8(dik, dik_q8, dik_s, idim, 0, inkv, nullptr);
+    set_idx_tile(false);
+    strata::poly::nc_idx_score(diq, diw, dik, ds_f32, idim, iheads, inkv, irows, w_scale, nullptr, 64);
+    strata::poly::nc_idx_score_q8(diq, diw, dik_q8, dik_s, ds_q8_s, idim, iheads, inkv, irows, w_scale, nullptr, 64);
+    set_idx_tile(true);
+    strata::poly::nc_idx_score_q8(diq, diw, dik_q8, dik_s, ds_q8_t, idim, iheads, inkv, irows, w_scale, nullptr, 64);
+    ck(cudaDeviceSynchronize(), "sync idx q8");
+
+    std::vector<float> sf32((size_t) irows * inkv), sq8s(sf32.size()), sq8t(sf32.size());
+    ck(cudaMemcpy(sf32.data(), ds_f32, sbytes, cudaMemcpyDeviceToHost), "d2h sf32");
+    ck(cudaMemcpy(sq8s.data(), ds_q8_s, sbytes, cudaMemcpyDeviceToHost), "d2h sq8s");
+    ck(cudaMemcpy(sq8t.data(), ds_q8_t, sbytes, cudaMemcpyDeviceToHost), "d2h sq8t");
+    int ibit_diff = 0;
+    float imax_err = 0.0f;
+    for (size_t i = 0; i < sf32.size(); ++i) {
+        if (std::memcmp(&sq8s[i], &sq8t[i], sizeof(float)) != 0) ++ibit_diff;
+        if (std::isfinite(sf32[i]) || std::isfinite(sq8t[i]))
+            imax_err = std::max(imax_err, std::fabs(sf32[i] - sq8t[i]));
+    }
+    const bool idx_ok = (ibit_diff == 0) && (imax_err < 0.05f);
+    std::fprintf(stderr, "  idx_q8 (128x4, n_kv=128, rows=16): scalar-vs-tiled bit_diff=%d max_err_vs_f32=%.6f %s\n",
+                 ibit_diff, imax_err, idx_ok ? "OK" : "FAIL");
+    if (!idx_ok) ++fails;
+
+    free_dev(diq); free_dev(diw); free_dev(dik); free_dev(ds_f32); free_dev(ds_q8_s); free_dev(ds_q8_t);
+    free_dev(dik_q8); free_dev(dik_s);
+    return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -195,6 +315,9 @@ int main() {
     fails += test_mqa_bitexact(rng, 256, 16, 512, 3, 100, true, 13, true, 1, "rows=3 under threshold");
     fails += test_mqa_bitexact(rng, 512, 4, 128, 8, 0, false, 0, false, 0, "dim=512 fallback");
     fails += test_mqa_bitexact(rng, 100, 3, 64, 8, 10, true, 7, false, 0, "dim=100 fallback sparse");
+
+    std::fprintf(stderr, "nc_mqa_attend_q8 & nc_idx_score_q8 (Q8_0 KV + indexer cache):\n");
+    fails += test_kv_q8(rng);
 
     if (fails) {
         std::fprintf(stderr, "poly_nemochonk_mqa_test: %d FAILURES\n", fails);

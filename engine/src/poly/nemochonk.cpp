@@ -631,6 +631,14 @@ size_t NemoChonk::recurrent_floats() const {
 // position, growing with the sequence).  The MTP draft block is skipped (its caches are lot 7).  The
 // indexer's selection scratch is allocated here too.
 void NemoChonk::alloc_caches() {
+    const char* kv_q8_env = std::getenv("NC_KV_Q8");
+    const bool want_q8 = (opt_.kv_format == KvFmt::kQ8_0) || (kv_q8_env && *kv_q8_env == '1');
+    kv_q8_ = want_q8 && (geo_.head_dim % 32 == 0) && (geo_.idx_dim % 32 == 0);
+    if (want_q8 && !kv_q8_) {
+        std::fprintf(stderr, "nemochonk: Q8_0 KV requested but head_dim=%d or idx_dim=%d is not a multiple of 32; falling back to FP32\n",
+                     geo_.head_dim, geo_.idx_dim);
+    }
+    int n_attn_alloc = 0;
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
@@ -638,16 +646,34 @@ void NemoChonk::alloc_caches() {
         // indexer-K caches here like the trunk's attention blocks.  It has no recurrent state (the
         // recurrent_floats() count stops at n_layer), so the else branch is never taken for it.
         if (geo_.is_attn(il)) {
-            // Lot 4: the MQA K/V caches (one shared head) and the indexer's key cache, a row a position.
-            B.mqa_k = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
-            B.mqa_v = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
-            B.idx_k = (float*) kv_alloc((size_t) geo_.idx_dim * sizeof(float), 1);
+            ++n_attn_alloc;
+            if (kv_q8_) {
+                B.mqa_k_q8 = (int8_t*) kv_alloc((size_t) geo_.head_dim, 1);
+                B.mqa_k_s  = (uint16_t*) kv_alloc((size_t) (geo_.head_dim / 32) * sizeof(uint16_t), 1);
+                B.mqa_v_q8 = (int8_t*) kv_alloc((size_t) geo_.head_dim, 1);
+                B.mqa_v_s  = (uint16_t*) kv_alloc((size_t) (geo_.head_dim / 32) * sizeof(uint16_t), 1);
+                B.idx_k_q8 = (int8_t*) kv_alloc((size_t) geo_.idx_dim, 1);
+                B.idx_k_s  = (uint16_t*) kv_alloc((size_t) (geo_.idx_dim / 32) * sizeof(uint16_t), 1);
+            } else {
+                // Lot 4: the MQA K/V caches (one shared head) and the indexer's key cache, a row a position.
+                B.mqa_k = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
+                B.mqa_v = (float*) kv_alloc((size_t) geo_.head_dim * sizeof(float), 1);
+                B.idx_k = (float*) kv_alloc((size_t) geo_.idx_dim * sizeof(float), 1);
+            }
         } else {
             B.past = st;
             st += (size_t) (geo_.conv_k - 1) * geo_.conv_dim;
             B.s = st;
             st += (size_t) geo_.n_group * geo_.state * geo_.state;
         }
+    }
+    if (kv_q8_ && n_attn_alloc > 0) {
+        const size_t q8_per_tok = (size_t) n_attn_alloc * ((size_t) (2 * geo_.head_dim + geo_.idx_dim) * 34 / 32);
+        const size_t f32_per_tok = (size_t) n_attn_alloc * (size_t) (2 * geo_.head_dim + geo_.idx_dim) * sizeof(float);
+        std::fprintf(stderr, "nemochonk: KV + indexer cache in Q8_0 (%d attn blocks: %.2f KiB/tok vs %.2f KiB/tok FP32, ~%.0f MiB saved @ %lld ctx)\n",
+                     n_attn_alloc, q8_per_tok / 1024.0, f32_per_tok / 1024.0,
+                     (double) (f32_per_tok - q8_per_tok) * (double) opt_.max_context / (1024.0 * 1024.0),
+                     (long long) opt_.max_context);
     }
     // The indexer's top-k selection scratch: rows_ * idx_topk indices (lot 4).
     if (!iq_sel_) iq_sel_ = (int32_t*) dmalloc((size_t) rows_ * geo_.idx_topk * sizeof(int32_t), "scratch");
@@ -913,16 +939,25 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
     lin(B.attn_v, xn_, mq_v_, n, xq_);
 
     // 2. Store K/V into the caches at [pos, pos + n).
-    ck(cudaMemcpyAsync(B.mqa_k + (size_t) pos * hd, mq_k_, (size_t) n * hd * sizeof(float),
-                       cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store mqa k");
-    ck(cudaMemcpyAsync(B.mqa_v + (size_t) pos * hd, mq_v_, (size_t) n * hd * sizeof(float),
-                       cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store mqa v");
+    if (kv_q8_) {
+        store_q8(mq_k_, B.mqa_k_q8, B.mqa_k_s, hd, pos, n, st_);
+        store_q8(mq_v_, B.mqa_v_q8, B.mqa_v_s, hd, pos, n, st_);
+    } else {
+        ck(cudaMemcpyAsync(B.mqa_k + (size_t) pos * hd, mq_k_, (size_t) n * hd * sizeof(float),
+                           cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store mqa k");
+        ck(cudaMemcpyAsync(B.mqa_v + (size_t) pos * hd, mq_v_, (size_t) n * hd * sizeof(float),
+                           cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store mqa v");
+    }
 
     // 3. The indexer's key: project, LayerNorm (LLM_NORM: mean and variance, eps = norm_eps), store.
     lin(B.idx_attn_k, xn_, iq_k_, n, xq_);
     layer_norm(iq_k_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), iq_k_, idim, n, geo_.norm_eps, st_);
-    ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
-                       cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store indexer k");
+    if (kv_q8_) {
+        store_q8(iq_k_, B.idx_k_q8, B.idx_k_s, idim, pos, n, st_);
+    } else {
+        ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
+                           cudaMemcpyDeviceToDevice, cs(st_)), "nemochonk: store indexer k");
+    }
 
     // 4. Past top_k positions, the sparse mask: the indexer's query and weights, the scores, the top-k.
     const int32_t* sel = nullptr;
@@ -946,8 +981,13 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
         const float w_scale = 1.0f / std::sqrt((float) idim * (float) iheads);
         for (int c0 = 0; c0 < n; c0 += chunk) {
             const int m = std::min(chunk, n - c0);
-            nc_idx_score(iq_q_ + (size_t) c0 * iheads * idim, iq_w_ + (size_t) c0 * iheads, B.idx_k, iq_score_, idim,
-                         iheads, n_kv, m, w_scale, st_, pos + c0);
+            if (kv_q8_) {
+                nc_idx_score_q8(iq_q_ + (size_t) c0 * iheads * idim, iq_w_ + (size_t) c0 * iheads, B.idx_k_q8,
+                                B.idx_k_s, iq_score_, idim, iheads, n_kv, m, w_scale, st_, pos + c0);
+            } else {
+                nc_idx_score(iq_q_ + (size_t) c0 * iheads * idim, iq_w_ + (size_t) c0 * iheads, B.idx_k, iq_score_,
+                             idim, iheads, n_kv, m, w_scale, st_, pos + c0);
+            }
             prof_mark(1);
             nc_idx_topk(iq_score_, n_kv, itopk, iq_sel_ + (size_t) c0 * itopk, m, st_);
             prof_mark(2);
@@ -959,7 +999,12 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
     // 5. The MQA attention: dense below top_k positions, sparse on the selection past it.
     const float scale = 1.0f / std::sqrt((float) hd);
     prof_mark(0);   // below top_k positions: the projections only (the mark above did not run)
-    nc_mqa_attend(mq_q_, B.mqa_k, B.mqa_v, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_, true);
+    if (kv_q8_) {
+        nc_mqa_attend_q8(mq_q_, B.mqa_k_q8, B.mqa_k_s, B.mqa_v_q8, B.mqa_v_s, sel, n_sel, mq_out_, hd, nh, n_kv,
+                         scale, pos, n, st_, true);
+    } else {
+        nc_mqa_attend(mq_q_, B.mqa_k, B.mqa_v, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_, true);
+    }
     prof_mark(3);
 
     // 6. The output projection.  Lot 6 fix: mq_out_ (n_head*head_dim floats) is not xn_ — xq_ holds
@@ -2030,17 +2075,26 @@ void NemoChonk::block_rows(int64_t pos, int n) {
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     lin(B.attn_k, xn_, mq_k_, n, xq_);
     lin(B.attn_v, xn_, mq_v_, n, xq_);
-    ck(cudaMemcpyAsync(B.mqa_k + (size_t) pos * hd, mq_k_, (size_t) n * hd * sizeof(float),
-                       cudaMemcpyDeviceToDevice, cs(st_)),
-       "nemochonk: store draft mqa k");
-    ck(cudaMemcpyAsync(B.mqa_v + (size_t) pos * hd, mq_v_, (size_t) n * hd * sizeof(float),
-                       cudaMemcpyDeviceToDevice, cs(st_)),
-       "nemochonk: store draft mqa v");
+    if (kv_q8_) {
+        store_q8(mq_k_, B.mqa_k_q8, B.mqa_k_s, hd, pos, n, st_);
+        store_q8(mq_v_, B.mqa_v_q8, B.mqa_v_s, hd, pos, n, st_);
+    } else {
+        ck(cudaMemcpyAsync(B.mqa_k + (size_t) pos * hd, mq_k_, (size_t) n * hd * sizeof(float),
+                           cudaMemcpyDeviceToDevice, cs(st_)),
+           "nemochonk: store draft mqa k");
+        ck(cudaMemcpyAsync(B.mqa_v + (size_t) pos * hd, mq_v_, (size_t) n * hd * sizeof(float),
+                           cudaMemcpyDeviceToDevice, cs(st_)),
+           "nemochonk: store draft mqa v");
+    }
     lin(B.idx_attn_k, xn_, iq_k_, n, xq_);
     layer_norm(iq_k_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), iq_k_, idim, n, geo_.norm_eps, st_);
-    ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
-                       cudaMemcpyDeviceToDevice, cs(st_)),
-       "nemochonk: store draft indexer k");
+    if (kv_q8_) {
+        store_q8(iq_k_, B.idx_k_q8, B.idx_k_s, idim, pos, n, st_);
+    } else {
+        ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
+                           cudaMemcpyDeviceToDevice, cs(st_)),
+           "nemochonk: store draft indexer k");
+    }
 }
 
 // The draft block's attention at an explicit position: the full mixer (projections, cache stores, indexer,

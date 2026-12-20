@@ -767,6 +767,10 @@ void nc_hh_step(const float* qm, const float* km, const float* vm, const float* 
 /// scalar kernel.
 void nc_idx_score(const float* q, const float* w, const float* k, float* score, int dim, int heads,
                   int n_kv, int rows, float w_scale, void* stream, int64_t pos = -1);
+/// Q8_0 variant of nc_idx_score: k_q8 holds n_kv * dim int8 codes, k_s holds n_kv * (dim / 32) fp16 scales
+/// (written by store_q8).  dim must be a multiple of 32.  Respects NC_IDX_TILE=1 for dim 128, 4 heads.
+void nc_idx_score_q8(const float* q, const float* w, const int8_t* k_q8, const uint16_t* k_s, float* score,
+                     int dim, int heads, int n_kv, int rows, float w_scale, void* stream, int64_t pos = -1);
 /// NemoChonk's top-k selection (lot 4): one token's n scores, the k highest indices, the lower index
 /// first among equals, written sorted by index ascending, -1 past min(n, k).  out: rows * k.  k: 1 to 2048.
 void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void* stream);
@@ -779,6 +783,11 @@ void nc_idx_topk(const float* score, int n, int k, int32_t* out, int rows, void*
 void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t* sel, int n_sel,
                    float* out, int dim, int n_head, int n_kv, float scale, int64_t pos, int rows,
                    void* stream, bool causal_sel = false);
+/// Q8_0 variant of nc_mqa_attend: k_q8/v_q8 hold n_kv * dim int8 codes, k_s/v_s hold n_kv * (dim / 32) fp16 scales
+/// (written by store_q8).  dim must be a multiple of 32.  Respects NC_MQA_TILE=1 for dims 64/128/256, rows >= 8.
+void nc_mqa_attend_q8(const float* q, const int8_t* k_q8, const uint16_t* k_s, const int8_t* v_q8,
+                      const uint16_t* v_s, const int32_t* sel, int n_sel, float* out, int dim, int n_head,
+                      int n_kv, float scale, int64_t pos, int rows, void* stream, bool causal_sel = false);
 /// NemoChonk's expert sub-batching (lot 9).  dst row s = src row idx[s] (rows of row_bytes bytes, a multiple of 4).
 void nc_gather_rows(const void* src, void* dst, const int32_t* idx, int count, size_t row_bytes, void* stream);
 /// acc[t][i] += sum_j w[t * n_used + j] * x[inv[t * n_used + j]][i] (rows of n floats), j in order.

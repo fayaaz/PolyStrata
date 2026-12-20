@@ -196,10 +196,13 @@ private:
         // the recurrent caches, points into state_ assigned by alloc_caches() (lot 3)
         float* past = nullptr;   ///< the short conv's past inputs, (conv_k - 1) * conv_dim floats
         float* s = nullptr;      ///< the Householder state, n_group * state * state floats
-        // the attention caches, from kv_alloc()/seq_alloc() in alloc_caches() (lot 4)
+        // the attention caches, from kv_alloc()/seq_alloc() in alloc_caches() (lot 4; Q8_0 opt-in via --kv q8_0 / NC_KV_Q8=1)
         float* mqa_k = nullptr;  ///< the MQA key cache, head_dim floats a position (one shared head)
         float* mqa_v = nullptr;  ///< the MQA value cache, head_dim floats a position
         float* idx_k = nullptr;  ///< the indexer's key cache, idx_dim floats a position
+        int8_t* mqa_k_q8 = nullptr;   uint16_t* mqa_k_s = nullptr;  ///< Q8_0 MQA K codes + fp16 scales (head_dim / 32)
+        int8_t* mqa_v_q8 = nullptr;   uint16_t* mqa_v_s = nullptr;  ///< Q8_0 MQA V codes + fp16 scales (head_dim / 32)
+        int8_t* idx_k_q8 = nullptr;   uint16_t* idx_k_s = nullptr;  ///< Q8_0 indexer K codes + fp16 scales (idx_dim / 32)
     };
 
     /// The named error the mixer hooks raise until their lot lands.
@@ -404,6 +407,7 @@ private:
     // lot 9 (NC_PROF=1): where the routed experts' time goes (ms, summed over calls; the stream is synchronized
     // between the phases, so the run is slower than without NC_PROF)
     bool xprof_ = false;
+    bool kv_q8_ = false;   ///< true when --kv q8_0 or NC_KV_Q8=1 stores MQA K/V + indexer K in Q8_0
     double xp_route_ = 0, xp_load_ = 0, xp_comp_ = 0;
     uint64_t xp_calls_ = 0, xp_rows_ = 0;
 };
