@@ -3729,10 +3729,23 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(CALL_START)))
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
+                if self.call_format == "mistral" and not self.plain_content and (self.schemas or not self.declared_only):
+                    # llama.cpp PR #32271 (ministral3): `[TOOL_CALLS]` closes an unclosed `[THINK]` block implicitly
+                    mc = self.buf.find(MISTRAL_CALL)
+                    if mc >= 0 and (i < 0 or mc < i):
+                        if mc:
+                            out.append(Event("reasoning", self._track(self.buf[:mc])))
+                        self.buf = self.buf[mc:]
+                        self.state, self.lead, self.after_think = "content", True, True
+                        self._reset_track()
+                        continue
                 if i < 0:
-                    keep = self._hold(self.buf, ((self.think_end, CALL_START, FUNC_START) if self.recover
-                                                 else (self.think_end, CALL_START))
-                                      if self.schemas and not self.whole else (self.think_end,))
+                    hold_tags = ((self.think_end, CALL_START, FUNC_START) if self.recover
+                                 else (self.think_end, CALL_START)) if self.schemas and not self.whole \
+                        else (self.think_end, MISTRAL_CALL) if (self.call_format == "mistral" and not self.plain_content
+                                                                and (self.schemas or not self.declared_only)) \
+                        else (self.think_end,)
+                    keep = self._hold(self.buf, hold_tags)
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]

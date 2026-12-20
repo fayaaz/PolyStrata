@@ -302,6 +302,14 @@ class ToolCallParserTest(unittest.TestCase):
         self.assertFalse(p.fast_path_ok("content"))
         self.assertFalse(p.fast_path_ok("reasoning_content"))
 
+    def test_tool_call_implicitly_closes_unclosed_thinking(self):
+        raw = '[THINK]forgot close tag[TOOL_CALLS]read[ARGS]{"path": "a.md"}'
+        _, evs = self._run(list(raw), thinking=True, stream_tools=True)
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "forgot close tag")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
+        calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+        self.assertEqual(calls, [("read", {"path": "a.md"})])
+
 
 class ServiceHttpToolCallsTest(unittest.TestCase):
     def _make_service(self, reply_text: str):
