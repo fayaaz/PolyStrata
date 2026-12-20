@@ -1528,9 +1528,9 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
     if (!device_sm_info(dev, major, sms)) return false;
     const cudaStream_t st = cs(stream);
 
-    // Decode & small batches (rows <= 8, including --basinkv-qsa with rows == 1): register-resident scorer,
-    // bit-exact with stock q4_qsa_score_kernel and CUDA Graph capturable.
-    if (rows <= 8) {
+    // Decode & small batches (rows <= 16, covering single-token AR, B<=8 DFlash2, and M<=15 RO burst verify):
+    // register-resident FP32 scorer, bit-exact with stock q4_qsa_score_kernel, 0 dynamic SMEM, CUDA Graph capturable.
+    if (rows <= 16) {
         const int gx = std::max(1, std::min(2 * sms, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
         if (rows <= 2) {
             launch_pdl(block_scores_rg_kernel<2>, dim3((unsigned) gx, 1u), dim3(SCORE_WARPS * 32), 0, st,

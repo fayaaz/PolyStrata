@@ -447,7 +447,7 @@ void DeepSeek4::route(int il, const float* logits, int32_t token, int* ids, floa
 bool DeepSeek4::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     if (!B.by_token.empty()) return false;
-    route_rows(rl_, n_expert_, n_used_, n, 2, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    route_rows_card(n, 2, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }
 

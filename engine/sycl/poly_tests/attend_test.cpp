@@ -1,7 +1,8 @@
 // engine/sycl/poly_tests/attend_test.cpp - attend() on SYCL against the host: random queries and an fp16 cache, Qwen3.6's heads (16 of
 // 256 values, groups of 8), one run of keys (score null) and several (a score buffer), 1 and 3 tokens, with and
 // without a window.  Fails past an error of 1e-4 of the values' magnitude.  Then a decode step at 16K and 32K keys
-// through both decode kernels against the host over 4 random draws (see there).
+// through both decode kernels against the host over 4 random draws (see there).  Then each row of a call against
+// itself alone, bit for bit (windows of guesses and a recording's room).
 #include "strata/poly/kernels.hpp"
 
 #include <sycl/sycl.hpp>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -151,6 +153,63 @@ int main() {
                 std::printf("%lld keys, rows %d whole %d, %d draws: RMS attend_kernel %.2e, attend_dec_kernel %.2e; worst %.2e, %.2e %s\n",
                             lp + 1, ri == 2 ? 4 : ri + 1, whole, draws, r[0], r[1], w[0], w[1], ok ? "ok" : "FAIL");
             }
+    }
+    // A row comes out with the same bits alone and among a call's other rows: windows of guesses of 2 to 8 rows, and a
+    // recording's room (`at`, keys past the rows), against each row's call alone, bit for bit, at places where the
+    // runs of keys of a call and of its rows alone used to part (ATT_DEC_FROM, run boundaries), through both decode
+    // kernels and with a sliding window.  (A recording below ATT_DEC_FROM keys takes the kernel its room chooses.)
+    {
+        const int wkeys = 4500, wrows_max = 8, chunk = 8;
+        std::mt19937 wr(7);
+        std::vector<uint16_t> wk(size_t(wkeys) * kv * dim), wv(wk.size());
+        for (size_t i = 0; i < wk.size(); ++i) {
+            wk[i] = sycl::bit_cast<uint16_t>(sycl::half(nd(wr)));
+            wv[i] = sycl::bit_cast<uint16_t>(sycl::half(nd(wr)));
+        }
+        std::vector<float> wq(size_t(wrows_max) * n_head * dim);
+        for (auto& v : wq) v = 2.0f * nd(wr);
+        auto* fk = sycl::malloc_device<uint16_t>(wk.size(), q);
+        auto* fv = sycl::malloc_device<uint16_t>(wv.size(), q);
+        auto* fq = sycl::malloc_device<float>(wq.size(), q);
+        auto* fo = sycl::malloc_device<float>(wq.size(), q);
+        auto* fs = sycl::malloc_device<float>(size_t(chunk) * n_head * wkeys, q);
+        auto* fat = sycl::malloc_device<long long>(1, q);
+        q.memcpy(fk, wk.data(), wk.size() * 2).wait();
+        q.memcpy(fv, wv.data(), wv.size() * 2).wait();
+        q.memcpy(fq, wq.data(), wq.size() * 4).wait();
+        const size_t hrow = size_t(n_head) * dim;
+        int checked = 0, parted = 0;
+        for (int dec = 0; dec < 2; ++dec) {
+            setenv("STRATA_SYCL_ATTN_DEC", dec ? "1" : "0", 1);
+            for (int window : {0, 700})
+                for (long long wp : {250LL, 2040LL, 2300LL, 4090LL, 4350LL})
+                    for (int rows : {2, 3, 5, 8})
+                        for (int rec = 0; rec < 2; ++rec) {
+                            if (rec && wp + 1 < 2048) continue;
+                            const int room = rec ? int(wp) + rows + 120 : 0;
+                            if (rec) q.memcpy(fat, &wp, sizeof(wp)).wait();
+                            strata::poly::attend(fq, fk, fv, wp, rows, fs, chunk, fo, dim, n_head, kv, scale, nullptr,
+                                                 window, 0, false, rec ? fat : nullptr, room);
+                            std::vector<float> all(size_t(rows) * hrow), one(hrow);
+                            q.memcpy(all.data(), fo, all.size() * 4).wait();
+                            for (int t = 0; t < rows; ++t) {
+                                strata::poly::attend(fq + size_t(t) * hrow, fk, fv, wp + t, 1, fs, chunk, fo, dim, n_head,
+                                                     kv, scale, nullptr, window);
+                                q.memcpy(one.data(), fo, one.size() * 4).wait();
+                                ++checked;
+                                if (std::memcmp(one.data(), all.data() + size_t(t) * hrow, hrow * 4)) {
+                                    ++parted;
+                                    if (parted <= 8)
+                                        std::printf("row %d of %d at %lld (window %d, dec %d, room %d) parts from it alone\n",
+                                                    t, rows, wp, window, dec, room);
+                                }
+                            }
+                        }
+        }
+        std::printf("rows in company against alone: %d of %d the same bits %s\n", checked - parted, checked,
+                    parted ? "FAIL" : "ok");
+        bad += parted > 0;
+        sycl::free(fk, q), sycl::free(fv, q), sycl::free(fq, q), sycl::free(fo, q), sycl::free(fs, q), sycl::free(fat, q);
     }
     unsetenv("STRATA_SYCL_ATTN_DEC");
     return bad ? 1 : 0;

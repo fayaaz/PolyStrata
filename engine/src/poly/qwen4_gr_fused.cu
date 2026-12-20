@@ -761,18 +761,7 @@ size_t align4_floats(size_t f) noexcept { return (f + 3u) & ~size_t(3); }
 bool q4_gr_fused_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_GR_FUSED");
-        if (v && v[0] != '\0') return v[0] != '0';
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-        // High-SM CUDA GPUs (SM >= 64, e.g. 114-SM RTX 4090 D) saturate the 260-block fused down grid;
-        // low-SM GPUs (SM < 64, e.g. 26-SM RTX 5060 Laptop) use GR_FAST instead.
-        int dev = 0, sm = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
-            return sm >= 64;
-        }
-        (void) cudaGetLastError();
-#endif
-        return false;
+        return v && v[0] != '\0' && v[0] != '0';
     }();
     return on;
 }

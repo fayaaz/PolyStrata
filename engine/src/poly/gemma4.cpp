@@ -2,6 +2,7 @@
 #include "gemma4.hpp"
 
 #include "runtime.hpp"
+#include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -101,7 +102,7 @@ void Gemma4::load_geometry() {
     clamp_exp_.assign((size_t) n_layer_, INFINITY);
     clamp_shexp_ = clamp_exp_;
 
-    if (other) {
+    if (other && opt_.draft) {
         dg_ = std::move(other);
         load_draft_shape();
         block_ = dg_.get();   // the file its tensors are read from (home())
@@ -161,6 +162,7 @@ void Gemma4::load_draft_shape() {
 
 // Twice, like the model's weights: the first time adds up the arena.
 void Gemma4::load_drafter() {
+    if (!opt_.draft || !dg_) return;
     const Shards& g = *dg_;
     auto up = [&](const std::string& name, int64_t a, int64_t b, Want w) { return upload(g.find(name), name, a, b, w); };
     d_pre_ = up("nextn.pre_projection.weight", 2 * n_embd_, d_embd_, kAnyMat);
@@ -396,6 +398,7 @@ void Gemma4::twin_cover(size_t halves) {
     const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
         free_b = vpool_bytes();
@@ -404,9 +407,17 @@ void Gemma4::twin_cover(size_t halves) {
     const size_t need = pool_on_ ? (twin_v_.base ? 2 * more : more) + 2 * pg_ : more;   // (a handle of rounding a side)
     size_t cut = free_b < need + quarter ? need + quarter - free_b : 0;
     if (cut) shrink_cache(cut);
+    const size_t before_k = twin_k_.mapped;
+    const size_t before_v = twin_v_.mapped;
     vmm_map(twin_k_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
     if (twin_v_.base)   // --kv int8k leaves the values in the fp16 cache: no twin of their own
         vmm_map(twin_v_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
+    if (!pool_on_ || !pool_claimed_) {
+        const size_t added =
+            (twin_k_.mapped > before_k ? twin_k_.mapped - before_k : 0) +
+            (twin_v_.mapped > before_v ? twin_v_.mapped - before_v : 0);
+        dxgi_reclaim_.note_alloc(added);
+    }
     twin_mapped_ = twin_k_.mapped / sizeof(uint16_t);
 }
 
@@ -557,10 +568,26 @@ size_t Gemma4::extra_bytes() const {
     return b;
 }
 
-// A window layer's rows, behind the recurrent state (which this architecture has none of) and the window layers
-// before it.
+// A window layer's rows, behind the recurrent state (which this architecture has none of, but state_n_ counts the
+// draft model's input row when one is loaded) and the window layers before it.
 void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
     if (!blocks_[(size_t) il].swa) return;
+    save_ring(il, pos, dst + state_n_ * sizeof(float));
+}
+
+// The window layers' rows alone, as load_extra() reads them back: what burst_window() saves before a burst and puts
+// back when not all of its guesses were right.  The engine's default saves nothing, and the rings were put back as
+// zeros.  Gemma 4 has no read-only verify (ro_verify_active() is false), so every burst saves and puts back, with or
+// without a draft model.
+void Gemma4::save_extra_only(uint8_t* dst) {
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (blocks_[(size_t) il].swa) save_ring(il, pos_, dst);
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+// Window layer il's rows at its place among the window layers' rows, which start at `rings`.
+void Gemma4::save_ring(int il, int64_t pos, uint8_t* rings) {
+    uint8_t* dst = rings;
     const auto whole = [&](const Block& B) {
         const size_t codes = (size_t) B.n_kv * B.dim;
         const size_t delta = int8() ? (size_t) B.n_kv * (B.dim / kQ8_0Values) * sizeof(uint16_t) : 0;
@@ -568,7 +595,6 @@ void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
         if (int8k()) return codes + delta + codes * sizeof(uint16_t);
         return 2 * (codes + delta);
     };
-    dst += state_n_ * sizeof(float);
     for (int j = 0; j < il; ++j)
         if (blocks_[(size_t) j].swa) dst += (size_t) keep_ * whole(blocks_[(size_t) j]);
     const Block& B = blocks_[(size_t) il];
@@ -932,9 +958,17 @@ float Gemma4::embed_scale() const { return std::sqrt((float) n_embd_); }
 
 bool Gemma4::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f,
-               ids, w, st_);
+    route_rows_card(n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f, ids, w);
     return true;
+}
+
+const float* Gemma4::expert_route_scale(int il) const {
+    const Block& B = blocks_[(size_t) il];
+    return B.escale_dev.p ? B.escale.data() : nullptr;
+}
+
+const float* Gemma4::expert_route_scale_dev(int il) const {
+    return fp(blocks_[(size_t) il].escale_dev);
 }
 
 // What ggml's MoE graph does for this model: the router's scores over the root of the width, a softmax over every

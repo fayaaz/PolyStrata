@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <chrono>
 #include <random>
 #include <string>
 #include <vector>
@@ -96,6 +97,31 @@ int main() {
         std::printf("rows %3d: output worst relative error %.2e, state %.2e %s\n", rows, eo / mo, es / ms, ok ? "ok" : "FAIL");
         fails += !ok;
         for (float* p : {dq, da, db, ddt, dA, ds, dz, don, dout}) sycl::free(p, q);
+    }
+    if (std::getenv("GDN_BENCH")) {   // GDN_BENCH=1: a prompt batch's gdn_step timed (1,024 and 4,096 rows), random inputs
+        for (int rows : {1024, 4096}) {
+            std::mt19937 rng(11);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            auto dev = [&](size_t n, float scale, float add) {
+                std::vector<float> v(n);
+                for (auto& x : v) x = nd(rng) * scale + add;
+                float* d = sycl::malloc_device<float>(n, q);
+                q.memcpy(d, v.data(), n * 4).wait();
+                return d;
+            };
+            float *dq = dev(rn * rows, 1, 0), *da = dev(size_t(rows) * n_head, 1, 0), *db = dev(size_t(rows) * n_head, 1, 0),
+                  *ddt = dev(n_head, 0.5f, 0), *dA = dev(n_head, 0.1f, -0.7f), *ds = dev(size_t(n_head) * dim * dim, 0.05f, 0),
+                  *dz = dev(d_inner * rows, 1, 0), *don = dev(dim, 0.1f, 1), *dout = dev(d_inner * rows, 0, 0);
+            for (int w = 0; w < 2; ++w) strata::poly::gdn_step(dq, da, db, ddt, dA, ds, dz, don, dout, dim, n_head, k_heads, rows, eps, nullptr);
+            q.wait();
+            const int reps = 5;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < reps; ++i) strata::poly::gdn_step(dq, da, db, ddt, dA, ds, dz, don, dout, dim, n_head, k_heads, rows, eps, nullptr);
+            q.wait();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+            std::printf("gdn bench: %d rows, %.3f ms a call\n", rows, ms);
+            for (float* p : {dq, da, db, ddt, dA, ds, dz, don, dout}) sycl::free(p, q);
+        }
     }
     return fails ? 1 : 0;
 }

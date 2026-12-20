@@ -41,6 +41,9 @@ namespace sx = sycl::ext::oneapi::experimental;
 namespace strata::gpu {
 
 struct GraphImpl;
+// An event's fields and a graph's events, home and joined are read and written with capture_mu held (engine threads
+// record, wait on and query events while another ends or destroys a capture); a wait on an event's sycl::event runs
+// after a copy of it is taken, with the lock let go.
 struct EventImpl {
     sycl::event ev;
     bool recorded = false;
@@ -431,12 +434,15 @@ Error stream_query(Stream s) {
 // goes on the captured queue itself (q_of()'s redirects) until the capture ends: after what was given before the
 // fork, as the event asks, and before the join.
 Error stream_wait_event(Stream s, Event e, unsigned) {
-    if (!e || !e->recorded) return kSuccess;   // CUDA: waiting on a never-recorded event is a no-op
+    if (!e) return kSuccess;
     return guarded([&] {
-        if (e->graph) {
-            sycl::queue* raw = s ? reinterpret_cast<sycl::queue*>(s) : &any_queue();
+        sycl::queue* raw = s ? reinterpret_cast<sycl::queue*>(s) : &any_queue();
+        sycl::event ev;
+        {
+            // e->graph is read under the lock: a capture's end or its graph's destruction on another thread clears it
             std::lock_guard<std::mutex> lk(capture_mu());
-            if (!captures().count(raw)) {
+            if (!e->recorded) return;   // CUDA: waiting on a never-recorded event is a no-op
+            if (e->graph && !captures().count(raw)) {
                 bool added = false;
                 {
                     std::lock_guard<std::mutex> rl(redirect_mu());
@@ -448,9 +454,9 @@ Error stream_wait_event(Stream s, Event e, unsigned) {
                 }
                 return;   // the same in-order queue as the event's: nothing to wait for
             }
+            ev = e->ev;
         }
-        sycl::queue& q = q_of(s);
-        q.ext_oneapi_submit_barrier({e->ev});
+        q_of(s).ext_oneapi_submit_barrier({ev});
     });
 }
 Error launch_host_func(Stream s, HostFn fn, void* arg) {
@@ -474,39 +480,51 @@ Error event_record(Event e, Stream s) {
     if (!e) return fail(kErrorInvalidValue);
     return guarded([&] {
         sycl::queue& q = q_of(s);
-        {
-            std::lock_guard<std::mutex> lk(capture_mu());
-            auto it = captures().find(&q);
-            detach_event(e);
-            if (it != captures().end()) {
-                e->graph = it->second;
-                e->graph->events.insert(e);
-            }
+        // the barrier goes in with the lock held, so it is in the capture exactly when the event belongs to it
+        // (begin_capture() and end_capture() start and stop the recording with the lock held too)
+        std::lock_guard<std::mutex> lk(capture_mu());
+        auto it = captures().find(&q);
+        detach_event(e);
+        if (it != captures().end()) {
+            e->graph = it->second;
+            e->graph->events.insert(e);
         }
         e->ev = q.ext_oneapi_submit_barrier();
         e->recorded = true;
         e->host_time = std::chrono::steady_clock::now();
     });
 }
+// a copy of the event's state, taken with capture_mu held (event_record() on another thread writes it)
+static bool recorded_ev(Event e, sycl::event* ev, std::chrono::steady_clock::time_point* t = nullptr) {
+    std::lock_guard<std::mutex> lk(capture_mu());
+    if (!e->recorded) return false;
+    *ev = e->ev;
+    if (t) *t = e->host_time;
+    return true;
+}
 Error event_query(Event e) {
-    if (!e || !e->recorded) return kSuccess;
+    sycl::event ev;
+    if (!e || !recorded_ev(e, &ev)) return kSuccess;
     bool done = false;
     Error rc = guarded([&] {
-        done = e->ev.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+        done = ev.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
     });
     if (rc != kSuccess) return rc;
     return done ? kSuccess : kNotReady;
 }
 Error event_synchronize(Event e) {
-    if (!e || !e->recorded) return kSuccess;
-    return guarded([&] { e->ev.wait_and_throw(); });
+    sycl::event ev;
+    if (!e || !recorded_ev(e, &ev)) return kSuccess;
+    return guarded([&] { ev.wait_and_throw(); });
 }
 // no profiling queues: the host clock at the two records, after both completed (a coarse figure, for logs only)
 Error event_elapsed_ms(float* ms, Event a, Event b) {
-    if (!a || !b || !a->recorded || !b->recorded) return fail(kErrorInvalidValue);
-    Error rc = guarded([&] { a->ev.wait_and_throw(); b->ev.wait_and_throw(); });
+    sycl::event ea, eb;
+    std::chrono::steady_clock::time_point ta, tb;
+    if (!a || !b || !recorded_ev(a, &ea, &ta) || !recorded_ev(b, &eb, &tb)) return fail(kErrorInvalidValue);
+    Error rc = guarded([&] { ea.wait_and_throw(); eb.wait_and_throw(); });
     if (rc != kSuccess) return rc;
-    *ms = std::chrono::duration<float, std::milli>(b->host_time - a->host_time).count();
+    *ms = std::chrono::duration<float, std::milli>(tb - ta).count();
     return kSuccess;
 }
 
@@ -518,30 +536,32 @@ Error begin_capture(Stream s) {
     return guarded([&] {
         auto* g = new GraphImpl{sx::command_graph<sx::graph_state::modifiable>(q.get_context(), q.get_device())};
         g->home = &q;
-        g->g.begin_recording(q);
         std::lock_guard<std::mutex> lk(capture_mu());
+        g->g.begin_recording(q);
         captures()[&q] = g;
     });
 }
 Error end_capture(Stream s, Graph* out) {
     sycl::queue& q = q_of(s);
     GraphImpl* g = nullptr;
+    Error rc = kSuccess;
     {
         std::lock_guard<std::mutex> lk(capture_mu());
         auto it = captures().find(&q);
         if (it == captures().end()) return fail(kErrorInvalidValue);
         g = it->second;
         captures().erase(it);
-        std::lock_guard<std::mutex> rl(redirect_mu());
-        for (sycl::queue* j : g->joined)
-            if (redirects().erase(j)) g_redirects.fetch_sub(1, std::memory_order_acq_rel);
-        g->joined.clear();
+        {
+            std::lock_guard<std::mutex> rl(redirect_mu());
+            for (sycl::queue* j : g->joined)
+                if (redirects().erase(j)) g_redirects.fetch_sub(1, std::memory_order_acq_rel);
+            g->joined.clear();
+        }
         forget_events(g);
+        // with the lock held: an event recorded on q from now on is outside the graph, and its barrier too
+        rc = guarded([&] { g->g.end_recording(q); });
     }
-    Error rc = guarded([&] {
-        g->g.end_recording(q);
-        g->nodes = g->g.get_nodes().size();
-    });
+    if (rc == kSuccess) rc = guarded([&] { g->nodes = g->g.get_nodes().size(); });
     if (rc != kSuccess) {
         delete g;
         if (out) *out = nullptr;

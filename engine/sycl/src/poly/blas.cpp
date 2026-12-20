@@ -68,7 +68,7 @@ struct Blocks {
 sycl::event fused_stats(sycl::queue& q, const Blocks bl, const sycl::half* qh, const sycl::half* K, int64_t ld_kv, float* mi,
                         int64_t total16) {
     constexpr int dim = kFusedDim;
-    auto body = [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    auto body = [=](sycl::nd_item<1> it) {
         using namespace xe;
         auto sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
@@ -217,7 +217,7 @@ sycl::event fused_stats(sycl::queue& q, const Blocks bl, const sycl::half* qh, c
             }
     };
     return q.parallel_for(sycl::nd_range<1>(size_t((total16 + kFusedWG - 1) / kFusedWG) * kFusedWG * 16, kFusedWG * 16),
-                          sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, body);
+                          strata::sycl_dev::grf256_sg16<sycl::nd_item<1>>(body));
 }
 
 // a block's P ([head][t][keys]) the other way round, so that a store writes a row's consecutive keys: Q is the dpas's
@@ -228,7 +228,7 @@ sycl::event fused_p(sycl::queue& q, const sycl::half* qh, const sycl::half* K, i
                     const float* mi, sycl::half* P, int64_t tb, int64_t keys, int64_t first) {
     const int64_t gr = int64_t(group) * tb, per_g = (gr + 15) / 16, nrows = gr * kv_heads;
     const int64_t chunks = (keys + kFusedChunk - 1) / kFusedChunk;
-    auto body = [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    auto body = [=](sycl::nd_item<1> it) {
         using namespace xe;
         auto sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
@@ -304,7 +304,7 @@ sycl::event fused_p(sycl::queue& q, const sycl::half* qh, const sycl::half* K, i
     };
     const int64_t n_sg = kv_heads * per_g * chunks;
     return q.parallel_for(sycl::nd_range<1>(size_t((n_sg + kFusedWG - 1) / kFusedWG) * kFusedWG * 16, kFusedWG * 16),
-                          sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, body);
+                          strata::sycl_dev::grf256_sg16<sycl::nd_item<1>>(body));
 }
 
 }  // namespace
@@ -436,6 +436,14 @@ bool attend_batch_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, in
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
     if (!n) return;
     strata::sycl_dev::q(stream).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { out[i] = strata::sycl_dev::bf16_to_float(w[i]); });
+}
+
+// n IEEE FP16 values as floats (an FP16 rollback snapshot's restore; exact)
+void f16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
+    if (!n) return;
+    strata::sycl_dev::q(stream).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        out[i] = float(sycl::bit_cast<sycl::half>(w[i]));
+    });
 }
 
 }  // namespace strata::poly

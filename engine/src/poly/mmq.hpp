@@ -64,6 +64,22 @@ public:
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                 int64_t ld_dst, void* stream, const int32_t* from = nullptr);
 
+#if defined(STRATA_GPU_SYCL)
+    /// mul_swiglu() takes a gate_up matrix of ggml_type [w_rows, w_cols] (gate rows, then as many up rows).
+    static bool swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// mul() of such a matrix (ids as mul()'s, no `from`) whose products go straight through swiglu_clamp_i8_rows() with
+    /// no expert scales: its halves into xq_out as that kernel writes them for out_rows rows, the floats not written.
+    void mul_swiglu(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                    const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* xq_out,
+                    int64_t out_rows, float limit, void* stream);
+    /// mul_half() takes a matrix of ggml_type [w_rows, w_cols] (STRATA_SYCL_MOE_HALF=1 only: a change of bits).
+    static bool half_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// mul() (ids as mul()'s, no `from`) with each sum written as a half into dst_halves, ld_dst halves a row.
+    void mul_half(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* dst_halves,
+                  int64_t ld_dst, void* stream);
+#endif
+
     /// What a mul() with a matrix of ggml_type, [w_rows, w_cols], of up to `rows` rows takes on the card beside its
     /// arguments: floats for its products when they go to dst by ids or to rows not 16-byte aligned (ld_dst), and
     /// halves for the matrix on the BLAS path, which also takes the BLAS library.

@@ -22,11 +22,44 @@ if sys.platform == "win32":
 
 import bisect
 import json
+import os
 import pathlib
 import sys
 import threading
 
 import regex
+
+_FAST_BPE_MOD = None
+_FAST_BPE_TRIED = False
+
+_FAST_BPE_CANARY = (
+    "Hello, world! It's we'll don't 'should",
+    "def f(x):\n\treturn x  # comment\r\n\r\n",
+    "  leading   and\n\n  trailing  \u00a0\u2028",
+    "\u4f60\u597d\uff0c\u4e16\u754c \U0001f600\U0001f680",
+    "e\u0301\u0301 combining \x00\x01\x7f 1234567890",
+    "a" * 80 + "\u4f60\u597d" * 30,
+)
+
+
+def _fast_bpe_enabled() -> bool:
+    return os.environ.get("STRATA_FAST_BPE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_fast_bpe_mod():
+    global _FAST_BPE_MOD, _FAST_BPE_TRIED
+    if not _FAST_BPE_TRIED:
+        _FAST_BPE_TRIED = True
+        try:
+            import _fast_bpe as mod
+            _FAST_BPE_MOD = mod
+        except ImportError:
+            try:
+                from tools import _fast_bpe as mod
+                _FAST_BPE_MOD = mod
+            except ImportError:
+                _FAST_BPE_MOD = None
+    return _FAST_BPE_MOD
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 def bytes_to_unicode() -> dict[int, str]:
@@ -302,12 +335,35 @@ class Tokenizer:
         # type-3 case agreed.  Treating both classes alike costs 3 strings in 1229 and silently changes a chat
         # prompt, because `<|im_end|>` decomposed into ordinary pieces is not the token the model expects.
         self.special_tokens: dict[str, int] = {}
+        self._extra_type: dict[int, int] = {}
         if token_types:
             for i, ty in enumerate(token_types):
-                if ty in (3, 4):
+                if ty in (3, 4) and i < len(tokens):
                     self.special_tokens[tokens[i]] = i
-        always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
-        self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
+        # A truncated token_type.json (e.g. Swift packs with added tokens past
+        # the end of token_type.json) omits types for tail ids such as
+        # <|im_end|> or <think>; infer their special class cleanly while leaving
+        # parse_special / #537 plain-span handling intact.
+        if token_types is not None and len(token_types) < len(tokens):
+            always_text = {
+                "<think>", "</think>",
+                "<tool_call>", "</tool_call>",
+                "<tool_response>", "</tool_response>",
+            }
+            for i in range(len(token_types), len(tokens)):
+                t = tokens[i]
+                if t in always_text:
+                    ty = 4
+                elif (len(t) >= 4 and " " not in t and "\n" not in t
+                      and ((t.startswith("<|") and t.endswith(">"))
+                           or (t.startswith("<") and t.endswith("|>")))):
+                    ty = 3
+                else:
+                    continue
+                self._extra_type[i] = ty
+                self.special_tokens[t] = i
+        always = [t for t, i in self.special_tokens.items() if self._token_type(i) == 4]
+        self.control_tokens = [t for t, i in self.special_tokens.items() if self._token_type(i) == 3]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
         self._always_re = self._alt(always)
@@ -318,6 +374,62 @@ class Tokenizer:
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        self._fast_bpe = None
+        if not self.raw and _fast_bpe_enabled():
+            self._init_fast_bpe(merges)
+
+    def _token_type(self, i: int) -> int:
+        if self.token_types and i < len(self.token_types):
+            return self.token_types[i]
+        if self.token_types is not None:
+            return self._extra_type.get(i, 1)
+        return 0
+
+    def _init_fast_bpe(self, merges: list[str]) -> None:
+        mod = _load_fast_bpe_mod()
+        if mod is None:
+            return
+        eff_types = self.token_types
+        if eff_types is not None and len(eff_types) < len(self.tokens):
+            eff_types = list(eff_types) + [self._extra_type.get(i, 1) for i in range(len(eff_types), len(self.tokens))]
+        try:
+            fb = mod.FastBPE(self.tokens, merges, eff_types, self.ignore_merges, self.PIECE_CACHE_MAX)
+        except Exception as e:
+            print(f"[strata] _fast_bpe disabled during init (falling back to pure Python): {e}",
+                  file=sys.stderr, flush=True)
+            return
+        # Canary parity self-check: verify bit-exact agreement with pure-Python BPE on diverse strings
+        # (including >64-byte heap path and, when ignore_merges=True, a direct vocab probe).
+        samples = list(_FAST_BPE_CANARY)
+        if self.ignore_merges:
+            for idx, tok in enumerate(self.tokens):
+                if len(tok) >= 4 and self._token_type(idx) not in (3, 4, 5):
+                    try:
+                        raw_probe = bytes(UNICODE_TO_BYTE[c] for c in tok).decode("utf-8")
+                    except (KeyError, UnicodeDecodeError):
+                        continue
+                    if raw_probe:
+                        samples.append(raw_probe)
+                        if len(samples) >= len(_FAST_BPE_CANARY) + 2:
+                            break
+        try:
+            for sample in samples:
+                want = self._encode_plain_py(sample)
+                got = fb.encode_pieces(self._pieces_concurrent(sample))
+                if got != want:
+                    print(f"[strata] _fast_bpe canary mismatch on {sample[:32]!r} "
+                          f"(got {len(got) if got is not None else None} ids vs {len(want)}); "
+                          "auto-disabling _fast_bpe", file=sys.stderr, flush=True)
+                    self._piece_ids.clear()
+                    return
+        except Exception as e:
+            print(f"[strata] _fast_bpe canary error ({e}); auto-disabling _fast_bpe",
+                  file=sys.stderr, flush=True)
+            self._piece_ids.clear()
+            return
+        self._piece_ids.clear()
+        fb.clear_cache()
+        self._fast_bpe = fb
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -482,9 +594,27 @@ class Tokenizer:
             pieces = out
         return pieces
 
-    def _encode_plain(self, text: str) -> list[int]:
-        if self.raw:
-            return self._encode_raw(text)
+    def _pieces_concurrent(self, text: str) -> list[str]:
+        """Same splitting rule as _pieces(), releasing the GIL inside `regex` via concurrent=True."""
+        if not self._seq:
+            return self._re.findall(text, concurrent=True)
+        pieces = [text]
+        for pat in self._seq:
+            out = []
+            for piece in pieces:
+                at = 0
+                for m in pat.finditer(piece, concurrent=True):
+                    if m.start() > at:
+                        out.append(piece[at:m.start()])
+                    if m.end() > m.start():
+                        out.append(m.group())
+                    at = m.end()
+                if at < len(piece):
+                    out.append(piece[at:])
+            pieces = out
+        return pieces
+
+    def _encode_plain_py(self, text: str) -> list[int]:
         out: list[int] = []
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
@@ -494,7 +624,7 @@ class Tokenizer:
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 direct_id = self.ids.get(mapped) if self.ignore_merges else None
-                if direct_id is not None and (not self.token_types or self.token_types[direct_id] not in (3, 4, 5)):
+                if direct_id is not None and self._token_type(direct_id) not in (3, 4, 5):
                     got = [direct_id]
                 else:
                     got = []
@@ -507,6 +637,16 @@ class Tokenizer:
                     cache[piece] = got
             out.extend(got)
         return out
+
+    def _encode_plain(self, text: str) -> list[int]:
+        if self.raw:
+            return self._encode_raw(text)
+        fb = self._fast_bpe
+        if fb is not None and _fast_bpe_enabled():
+            res = fb.encode_pieces(self._pieces_concurrent(text))
+            if res is not None:
+                return res
+        return self._encode_plain_py(text)
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
         """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
@@ -576,10 +716,11 @@ class Tokenizer:
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
             if self.raw:
                 t = self.tokens[i]
-                byte = self.token_types and self.token_types[i] == 6 and len(t) == 6 and t.startswith("<0x")
+                byte = (self.token_types and i < len(self.token_types) and self.token_types[i] == 6
+                        and len(t) == 6 and t.startswith("<0x"))
                 b = cache[i] = bytes([int(t[3:5], 16)]) if byte else t.replace(SPACE, " ").encode("utf-8")
                 return b
-            if self.token_types and i < len(self.token_types) and self.token_types[i] in (3, 4):
+            if self._token_type(i) in (3, 4):
                 # a CONTROL or USER_DEFINED token is its text, as llama.cpp gives it: DeepSeek V4's
                 # <｜begin▁of▁sentence｜> and DeepSeek's `<｜User｜>` are not in the byte alphabet; for Qwen's ASCII
                 # specials it is the same bytes the alphabet would give

@@ -11,6 +11,7 @@
 #include "strata/poly/kernels.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -1741,6 +1742,127 @@ void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, fl
         out[size_t(r) * n + i] = h;
         if (qb) q8_put(qb, (int) (size_t(r) * n + i), h);
     });
+}
+
+// route_rows()'s gate 5 (basic.cpp hands it here): Inkling 2's sigmoid, as CUDA's route_kernel and Inkling2::route_by()
+// take it.  Each gate is 1 / (1 + e^-x) with the exponential in double rounded to a float and the division rounded
+// once; the pick is gate + bias (the 8 largest, ties to the lower expert); the weights are the gates over their sum plus
+// 1e-20, rounded once.  On the Arc B390 float(sycl::exp(double)) in a kernel came out at a float's accuracy (7135 of
+// 16384 weights an ulp off the host's in poly_sycl_inkling2), and at icpx's default model the compiler dropped a
+// conversion's rounding as well (a pragma does not change that).  So this file, at -fp-model=precise, and an
+// exponential and divisions of its own made of fma, products by powers of two and exact remainders.
+namespace {
+inline double gate5_exp(double y) {   // e^y to about an ulp of a double, for a float's range
+    if (y > 200.0) return std::numeric_limits<double>::infinity();
+    if (y < -200.0) return 0.0;
+    const double k = sycl::rint(y * 1.4426950408889634);
+    double r = sycl::fma(-k, 6.93147180559945286227e-01, y);
+    r = sycl::fma(-k, 2.31904681384629955842e-17, r);   // |r| <= ln 2 / 2
+    double e = 1.0 / 6227020800.0;                       // Taylor to r^13 / 13!: under 1e-17 of e^r there
+    e = sycl::fma(e, r, 1.0 / 479001600.0);
+    e = sycl::fma(e, r, 1.0 / 39916800.0);
+    e = sycl::fma(e, r, 1.0 / 3628800.0);
+    e = sycl::fma(e, r, 1.0 / 362880.0);
+    e = sycl::fma(e, r, 1.0 / 40320.0);
+    e = sycl::fma(e, r, 1.0 / 5040.0);
+    e = sycl::fma(e, r, 1.0 / 720.0);
+    e = sycl::fma(e, r, 1.0 / 120.0);
+    e = sycl::fma(e, r, 1.0 / 24.0);
+    e = sycl::fma(e, r, 1.0 / 6.0);
+    e = sycl::fma(e, r, 0.5);
+    e = sycl::fma(e, r, 1.0);
+    e = sycl::fma(e, r, 1.0);
+    return e * sycl::bit_cast<double>(uint64_t(int64_t(k) + 1023) << 52);   // times 2^k, exact
+}
+// a / b rounded once (a >= 0, b > 0, both finite): the float nearest the quotient.  The first guess may be a float
+// division (the compiler takes float(double(a) / double(b)) for one, rightly, as the two are the same in IEEE), which
+// the device rounds to within 2.5 ulps (OpenCL's bound); of the 7 floats around it the one with the least remainder
+// wins, ties to the even one.
+inline float gate5_div(float a, float b) {
+    const float q = a / b;
+    const uint32_t u = sycl::bit_cast<uint32_t>(q);
+    float best = q;
+    double best_r = sycl::fabs(double(a) - double(q) * double(b));   // exact: a float's product with a float in a double
+    for (int s = -3; s <= 3; ++s) {
+        const uint32_t v = u + uint32_t(s);
+        if (s == 0 || (v & 0x7f800000u) == 0x7f800000u) continue;      // q itself; past the largest float
+        const float c = sycl::bit_cast<float>(v);
+        const double r = sycl::fabs(double(a) - double(c) * double(b));
+        if (r < best_r || (r == best_r && (v & 1u) == 0u)) best = c, best_r = r;
+    }
+    return best;
+}
+inline float gate5_sigmoid(float x) {
+    if ((sycl::bit_cast<uint32_t>(x) & 0x7fffffffu) > 0x7f800000u) return x;   // NaN stays NaN
+    const float t = 1.0f + float(gate5_exp(-double(x)));
+    if ((sycl::bit_cast<uint32_t>(t) & 0x7f800000u) == 0x7f800000u) return 0.0f;   // 1 / (1 + inf)
+    return gate5_div(1.0f, t);
+}
+template <int PER>
+void route_gate5_launch(const float* logits, int n_expert, int n_used, int rows, float in_scale, const float* bias,
+                        const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
+    const unsigned wg = unsigned((size_t(rows) * WARP + 255) / 256);
+    q(stream).parallel_for(grid(wg, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const int row = int(it.get_global_id(2)) / WARP, lane = int(it.get_global_id(2)) % WARP;
+        if (row >= rows) return;   // whole sub-groups
+        const float* lg = logits + size_t(row) * n_expert;
+        const float ninf = -std::numeric_limits<float>::infinity();
+        float p[PER], pick[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int e = lane + k * WARP;
+            if (e < n_expert) {
+                const float x = lg[e] * in_scale;
+                p[k] = gate5_sigmoid(x);
+                pick[k] = p[k] + (bias ? bias[e] : 0.0f);
+                // as route_launch(): a NaN or -inf pick goes last with weight 0 (on the bits)
+                const uint32_t u = sycl::bit_cast<uint32_t>(pick[k]);
+                if ((u & 0x7fffffffu) > 0x7f800000u || u == 0xff800000u) pick[k] = -FLT_MAX, p[k] = 0.0f;
+            } else {
+                p[k] = ninf, pick[k] = ninf;
+            }
+        }
+        float sum = 0.0f, mine = 0.0f;
+        int my_id = 0;
+        for (int j = 0; j < n_used; ++j) {
+            float best = ninf;
+            int at = n_expert;
+#pragma unroll
+            for (int k = 0; k < PER; ++k)
+                if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = shfl_xor(best, o);
+                const int a = shfl_xor(at, o);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (at >= n_expert) at = j < n_expert ? j : 0;   // (more picks than experts)
+            float pw = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = ninf;
+            pw = shfl(pw, at % WARP);
+            if ((sycl::bit_cast<uint32_t>(pw) & 0x7f800000u) == 0x7f800000u) pw = 0.0f;   // NaN or an infinity
+            sum += pw;
+            if (lane == j) mine = pw, my_id = at;
+        }
+        if (lane >= n_used) return;
+        float v = mine;
+        if (norm) v = gate5_div(v, sum + 1e-20f);
+        if (escale) v *= escale[my_id];
+        if (w_scale != 0.0f) v *= w_scale;
+        ids[size_t(row) * n_used + lane] = my_id;
+        w[size_t(row) * n_used + lane] = v;
+    });
+}
+}  // namespace
+
+void route_rows_gate5(const float* logits, int n_expert, int n_used, int rows, float in_scale, const float* bias,
+                      const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
+    if (n_expert <= 2 * WARP) route_gate5_launch<2>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+    else if (n_expert <= 4 * WARP) route_gate5_launch<4>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+    else if (n_expert <= 8 * WARP) route_gate5_launch<8>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+    else route_gate5_launch<16>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
 }
 
 }  // namespace strata::poly

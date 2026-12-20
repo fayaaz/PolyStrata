@@ -594,11 +594,7 @@ inline void row_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, i
         for (int j = 0; j < MAX_COLS; ++j)
             if (j < cols) acc[j] += F::dot(wv, x + size_t(j) * x_col_blocks + size_t(b) * XB);
     }
-    for (int j = 0; j < MAX_COLS; ++j)
-        if (j < cols) {
-            const float sum = warp_sum(acc[j]);
-            if (lane == 0) y[size_t(j) * n_out + row] = sum;
-        }
+    warp_sums_store(acc, cols, [&](int j, float sum) { y[size_t(j) * n_out + row] = sum; });   // warp_sum()'s bits
 }
 
 // A launch of groups_x x groups_y work-groups of ROWS sub-groups.  The formats that look codes up in a table (IQ3_XXS's
@@ -651,17 +647,22 @@ inline void rows_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, 
     }
 #pragma unroll
     for (int r = 0; r < RPS; ++r)
-#pragma unroll
-        for (int j = 0; j < MAX_COLS; ++j)
-            if (j < cols) {
-                const float sum = warp_sum(acc[r][j]);
-                if (lane == 0) y[size_t(j) * n_out + r0 + r] = sum;
-            }
+        warp_sums_store(acc[r], cols, [&](int j, float sum) { y[size_t(j) * n_out + r0 + r] = sum; });   // warp_sum()'s bits
 }
 
 // Rows a sub-group of a product of rows longer than 1024 takes at once (rows_dot), 0 for rows_per_sg()'s loop.  On an
 // Arc B390 (Q8_0, Inkling 2 Mini's shapes): 2 rows for 1024 rows (2304 x 1024: 32.6 -> 27.5 us, 8 columns 43.5 ->
 // 31.6), 4 for 6 columns or more of 2048 rows or more (2304 x 3072, 8 columns: 95.8 -> 85.2 us), else 1.
+// Columns a sub-group takes when launch() splits them (0: no split).  STRATA_SYCL_MMVQ_SPLIT=0 turns it off.
+inline int split_cols(int n_in, int n_out, int cols) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_MMVQ_SPLIT"); return !(e && e[0] == '0'); }();
+    if (!on || cols < 2) return 0;
+    // on an Arc B390, Q8_0 (cache-cold weights): 8192 x 260 at 3 / 4 columns 30.7 / 34.4 -> 27.4 / 29.4 us; 256 x 8192 at
+    // 6 / 8 columns 56.6 / 58.6 -> 44.9 / 50.7 us.  2048 x 512 is slower split (14.7 -> 16.8 us at 4 columns).
+    if (n_in >= 4096 && n_out <= 512) return cols <= 4 ? 2 : 4;
+    if (n_in <= 1024 && cols > 4) return 4;
+    return 0;
+}
 inline int dense_rows(int n_in, int n_out, int cols) {
     if (n_in <= 1024) return 0;
     if (n_out > 512 && n_out <= 1024 && n_out % 2 == 0) return 2;
@@ -674,6 +675,20 @@ template <int TYPE> void launch(const void* w, const void* x, float* y, int n_in
     const auto* xb = static_cast<const block_q8_1*>(x);
     const size_t xcb = size_t(n_in / 32);
     Q qq = q(stream);
+    // Few rows of many inputs (n_out <= 512: 260 x 8192 HC down-injects, 2 columns or more), or short rows of more than 4
+    // columns: the columns split over sub-groups, `cpg` each, the work-groups' second index the column group.  A column's
+    // sums are row_dot()'s whatever columns share its sub-group (the same blocks, lanes and order), so the same bits; the
+    // matrix is read once a column group (from the cache after the first).
+    if (const int cpg = split_cols(n_in, n_out, cols)) {
+        const int ncg = (cols + cpg - 1) / cpg, rps = rows_per_sg(n_in), per_wg = ROWS * rps;
+        run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, ncg, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+            const int c0 = int(it.get_group(1)) * cpg, cc = sycl::min(cpg, cols - c0);
+            const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
+            for (int row = r0; row < r0 + rps && row < n_out; ++row)
+                row_dot<TYPE>(wb, xb + size_t(c0) * xcb, y + size_t(c0) * n_out, n_in, n_out, cc, row, xcb, tab);
+        });
+        return;
+    }
     if (const int dr = dense_rows(n_in, n_out, cols)) {
         auto go = [&](auto rc) {
             constexpr int RPS = decltype(rc)::value, per_wg = ROWS * RPS;
@@ -1132,10 +1147,12 @@ struct ManyArgs {
     int n_out[kManyMost], type[kManyMost], wg0[kManyMost + 1], count;
 };
 template <int TYPE>
-inline void many_row(const ManyArgs& a, int k, int n_in, int r0) {
-    rows_dot<TYPE, 1>(a.w[k], a.x[k], a.y[k], n_in, a.n_out[k], 1, r0, size_t(n_in / 32), nullptr);
+inline void many_row(const ManyArgs& a, int k, int n_in, int cols, int r0) {
+    rows_dot<TYPE, 1>(a.w[k], a.x[k], a.y[k], n_in, a.n_out[k], cols, r0, size_t(n_in / 32), nullptr);
 }
-void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n_in, void* stream) {
+// `cols` columns of each input (a verify window's rows, back to back), each column's sums the bits launch<T>() gives
+// it alone with that many columns (rows_dot: the same blocks, lanes and order whatever rows a sub-group takes)
+void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n_in, void* stream, int cols = 1) {
     ManyArgs a{};
     a.count = m.count;
     for (int i = 0; i < m.count; ++i) {
@@ -1154,12 +1171,12 @@ void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n
         const int r0 = (g - a.wg0[k]) * ROWS + int(it.get_local_id(1));
         if (r0 >= a.n_out[k]) return;
         switch (a.type[k]) {
-            case 8: many_row<8>(a, k, n_in, r0); break;
-            case 10: many_row<10>(a, k, n_in, r0); break;
-            case 11: many_row<11>(a, k, n_in, r0); break;
-            case 12: many_row<12>(a, k, n_in, r0); break;
-            case 13: many_row<13>(a, k, n_in, r0); break;
-            default: many_row<14>(a, k, n_in, r0); break;
+            case 8: many_row<8>(a, k, n_in, cols, r0); break;
+            case 10: many_row<10>(a, k, n_in, cols, r0); break;
+            case 11: many_row<11>(a, k, n_in, cols, r0); break;
+            case 12: many_row<12>(a, k, n_in, cols, r0); break;
+            case 13: many_row<13>(a, k, n_in, cols, r0); break;
+            default: many_row<14>(a, k, n_in, cols, r0); break;
         }
     });
 }
@@ -1180,8 +1197,30 @@ bool native_mmvq_mixed(const int* types, const NativeMmvqMany& m, int n_in, void
     many_launch(types, false, m, n_in, stream);
     return true;
 }
-bool native_mmvq_pair(int, const void*, const void*, const void*, float*, float*, int, int, int, void*, int) {
-    return false;
+// The same launch with 2 to 8 columns (a verify window's rows): each weight block is read once for all of them, and
+// each output is the bits of the matrix's own launch<T>() with that many columns.
+bool native_mmvq_mixed_rows_fits(const int* types, const NativeMmvqMany& m, int n_in, int ncols) {
+    return ncols >= 2 && ncols <= MAX_COLS && many_fit(types, false, m, n_in);
+}
+bool native_mmvq_mixed_rows(const int* types, const NativeMmvqMany& m, int n_in, int ncols, void* stream) {
+    if (!native_mmvq_mixed_rows_fits(types, m, n_in, ncols)) return false;
+    many_launch(types, false, m, n_in, stream, ncols);
+    return true;
+}
+bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in,
+                      int n_out, int ncols, void* stream, int n_out2) {
+    NativeMmvqMany m{};
+    m.count = 2;
+    m.w[0] = w1;
+    m.w[1] = w2;
+    m.x_q8_1[0] = m.x_q8_1[1] = x_q8_1;
+    m.y[0] = y1;
+    m.y[1] = y2;
+    m.n_out[0] = n_out;
+    m.n_out[1] = n_out2 > 0 ? n_out2 : n_out;
+    if (ncols < 2 || ncols > MAX_COLS || !many_fit(&ggml_type, true, m, n_in)) return false;
+    many_launch(&ggml_type, true, m, n_in, stream, ncols);
+    return true;
 }
 
 }  // namespace strata::kernels
@@ -1489,6 +1528,7 @@ constexpr int XMX_PAD = 8;    // rows of halves behind the last that a tile of 8
 inline size_t xq_halves_at(int64_t rows, int64_t cols) {   // the halves' byte offset in xq
     return (size_t(rows) * size_t(cols / 32) * sizeof(block_q8_1) + 255) / 256 * 256;
 }
+size_t mmq_halves_at(int64_t rows, int64_t cols) { return xq_halves_at(rows, cols); }
 
 // The XMX products' decode.  A lane takes a piece of a block: 16 values, half s % 2 of 32-value chunk s / 2.
 // Raw<T>::load reads its bytes; Raw<T>::put writes its values (ggml's dequantize formulas, the same floats) as halves,
@@ -2246,10 +2286,19 @@ void mmq_xmx(const uint8_t* w, const int64_t* at, size_t stride, int n, const sy
 // dpas's B operand (lane = column, pairs of k); A comes by 2D block loads (rows past the batch read as zeros); the sums
 // go out from their registers.  No local memory but the table, no barrier.  The same halves, the same dpas in the same
 // order (k 16 at a time into one sum), so the same bits as mmq_xmx.
-template <int TYPE, int SGS, int TOK, bool PARTS = true>
+// SWI: a gate_up matrix (ff gate rows, then ff up rows) whose products go through swiglu_clamp_i8_rows() in the kernel:
+// a work-group's first SGS / 2 sub-groups take gate rows, the others the same up rows; the up sums pass through local
+// memory and the gate sub-groups write swiglu's halves to yh (ff a row, row ids[t]) as that kernel would, dst unused.
+struct Swi {
+    sycl::half* yh = nullptr;
+    int ff = 0;
+    float limit = 0.0f;
+    sycl::half* dh = nullptr;   // HO: the sums as halves here (Mmq::mul_half()), dst not written
+};
+template <int TYPE, int SGS, int TOK, bool PARTS = true, int PREV = 2, bool SWI = false, bool HO = false>
 void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const sycl::half* xh, const int32_t* bounds,
                const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, int w_rows, int w_cols,
-               void* stream) {
+               void* stream, Swi sw = Swi{}) {
     using F = Fmt<TYPE>;
     const int chunks = int((max_rows + TOK - 1) / TOK);
     if (chunks == 0) return;
@@ -2257,6 +2306,7 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
     const size_t groups = size_t(w_rows / (16 * SGS));
     qq.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> lt(sycl::range<1>(strata::kernels::kTable<TYPE> ? 256 : 1), h);
+        sycl::local_accessor<float, 1> lu(sycl::range<1>(SWI ? size_t(SGS / 2) * 16 * TOK : 1), h);   // SWI: up sums
         h.parallel_for(sycl::nd_range<2>({size_t(n) * size_t(chunks), groups * SGS * 16}, {1, SGS * 16}),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
             auto sg = it.get_sub_group();
@@ -2273,7 +2323,10 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
             }
             const int64_t t1 = sycl::min<int64_t>(r_hi, t0 + TOK);
             const int mt = int((t1 - t0 + 7) / 8);
-            const int row0 = int(it.get_group(1)) * (16 * SGS) + 16 * sgi;
+            // SWI: gate rows jb.., the up sub-groups the same up rows ff + jb..
+            const int jb = SWI ? int(it.get_group(1)) * (8 * SGS) + 16 * (sgi % (SGS / 2)) : 0;
+            const bool upper = SWI && sgi >= SGS / 2;
+            const int row0 = SWI ? jb + (upper ? sw.ff : 0) : int(it.get_group(1)) * (16 * SGS) + 16 * sgi;
             const uint8_t* we = at ? w + at[e] : w + size_t(e) * stride;
             const size_t row_bytes = size_t(w_cols / F::QK) * F::BYTES;
             const uint8_t* wr = we + size_t(row0 + lane) * row_bytes;
@@ -2282,7 +2335,7 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
             // stored): no branch between a step's products, so the tiles' loads overlap the products before them.
             // Each row's sums are the same products in the same order whatever MT, so the same bits.
             auto body = [&](auto mtc) {
-                constexpr int MT = decltype(mtc)::value, PRE = 2;
+                constexpr int MT = decltype(mtc)::value, PRE = PREV < MT ? PREV : MT;
                 xe::f8v acc[MT];
 #pragma unroll
                 for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
@@ -2342,13 +2395,42 @@ void mmq_xmx_r(const uint8_t* w, const int64_t* at, size_t stride, int n, const 
                         step(k0, v);
                     }
                 }
+                if constexpr (SWI) {
+                    float* up = lu.template get_multi_ptr<sycl::access::decorated::no>().get();
+                    const int sb = sgi % (SGS / 2);
+                    if (upper)
 #pragma unroll
-                for (int m = 0; m < MT; ++m)
+                        for (int m = 0; m < MT; ++m)
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        const int64_t t = t0 + 8 * m + r;
-                        if (t < t1) dst[size_t(ids ? ids[t] : t) * size_t(ld_dst) + row0 + lane] = acc[m][r];
+                            for (int r = 0; r < 8; ++r) up[(size_t(sb) * TOK + 8 * m + r) * 16 + lane] = acc[m][r];
+                    sycl::group_barrier(it.get_group());
+                    if (!upper) {
+                        const float limit = sw.limit;
+#pragma unroll
+                        for (int m = 0; m < MT; ++m)
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) {
+                                const int64_t t = t0 + 8 * m + r;
+                                if (t >= t1) continue;
+                                // swiglu_clamp_i8_rows()'s value of these sums (its scales 1)
+                                const float g = sycl::fmin(acc[m][r] * 1.0f, limit);
+                                const float u = sycl::fmin(sycl::fmax(up[(size_t(sb) * TOK + 8 * m + r) * 16 + lane] * 1.0f, -limit), limit);
+                                sw.yh[size_t(ids ? ids[t] : t) * size_t(sw.ff) + jb + lane] =
+                                    sycl::half(sycl::clamp(g / (1.0f + sycl::exp(-g)) * u, -65504.0f, 65504.0f));
+                            }
                     }
+                } else {
+#pragma unroll
+                    for (int m = 0; m < MT; ++m)
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            const int64_t t = t0 + 8 * m + r;
+                            if (t >= t1) continue;
+                            const size_t o = size_t(ids ? ids[t] : t) * size_t(ld_dst) + row0 + lane;
+                            if constexpr (HO) sw.dh[o] = sycl::half(sycl::clamp(acc[m][r], -65504.0f, 65504.0f));
+                            else dst[o] = acc[m][r];
+                        }
+                }
             };
             if (mt <= 2) body(std::integral_constant<int, 2>{});
             else if (TOK == 32 || mt <= 4) body(std::integral_constant<int, 4>{});
@@ -2442,13 +2524,44 @@ template <int TYPE, int SGS, class... A> void mmq_xmx_tok(int tok, A... a) {
                 else mmq_xmx_r<TYPE, SGS, 64, false>(a...);
                 return;
             }
+        // Tiles of xq loaded ahead in a step, a format's best in the replayed launches of a 4096-token Qwen4 prompt
+        // (64 rows a work-group; the same products in the same order, so the same bits): Q4_K 6 (201 -> 191 ms),
+        // Q5_K 4 (303 -> 259 ms), else 2.  STRATA_SYCL_MMQ_PRE=0: 2 for all, as before.
+        static const bool pre_on = [] {
+            const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
+            return !(v && v[0] == '0');
+        }();
         if (tok == 32) mmq_xmx_r<TYPE, SGS, 32>(a...);
+        else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6>(a...);
+        else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4>(a...);
         else mmq_xmx_r<TYPE, SGS, 64>(a...);
         return;
     }
     if (tok == 16) mmq_xmx<TYPE, SGS, 16>(a...);
     else if (tok == 32) mmq_xmx<TYPE, SGS, 32>(a...);
     else mmq_xmx<TYPE, SGS, 64>(a...);
+}
+// mmq_xmx_tok()'s kernel with SWI (Mmq::mul_swiglu()), the same tiles ahead
+template <int TYPE, int SGS, class... A> void mmq_xmx_swi(int tok, A... a) {
+    static const bool pre_on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
+        return !(v && v[0] == '0');
+    }();
+    if (tok == 32) mmq_xmx_r<TYPE, SGS, 32, true, 2, true>(a...);
+    else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6, true>(a...);
+    else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4, true>(a...);
+    else mmq_xmx_r<TYPE, SGS, 64, true, 2, true>(a...);
+}
+// mmq_xmx_tok()'s kernel with HO (Mmq::mul_half()), the same tiles ahead
+template <int TYPE, int SGS, class... A> void mmq_xmx_ho(int tok, A... a) {
+    static const bool pre_on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MMQ_PRE");
+        return !(v && v[0] == '0');
+    }();
+    if (tok == 32) mmq_xmx_r<TYPE, SGS, 32, true, 2, false, true>(a...);
+    else if (pre_on && TYPE == 12) mmq_xmx_r<TYPE, SGS, 64, true, 6, false, true>(a...);
+    else if (pre_on && TYPE == 13) mmq_xmx_r<TYPE, SGS, 64, true, 4, false, true>(a...);
+    else mmq_xmx_r<TYPE, SGS, 64, true, 2, false, true>(a...);
 }
 // tok: rows of xq a work-group takes, 16, 32 or 64 (mmq_xmx_r: 32 or 64)
 template <int TYPE, class... A> void mmq_xmx_any(int sgs, int tok, A... a) {
@@ -2612,6 +2725,81 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         mmq_launch<t()>(static_cast<const uint8_t*>(w), nullptr, stride, n, static_cast<const block_q8_1*>(xq), bounds, ids,
                         total_rows, bounds ? max_rows : total_rows, dst, ld_dst, int(w_rows), int(w_cols), stream);
     });
+}
+
+// The K formats a gate_up product takes swiglu into (Qwen4's experts: Q4_K, Q5_K, Q6_K), on mmq_xmx_r with 8 or 16
+// sub-groups a work-group: each a gate row block and its up rows.  STRATA_SYCL_MMQ_SWIGLU=0: never.
+bool Mmq::swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MMQ_SWIGLU");
+        return !(v && v[0] == '0');
+    }();
+    const int sgs = xmx_sgs(w_rows);
+    return on && xmx_on() && xmx_reg_on() && k_parts_on() && w_cols % 256 == 0 && w_rows % 2 == 0 && sgs >= 8 &&
+           (w_rows / 2) % (8 * sgs) == 0 && (ggml_type == 12 || ggml_type == 13 || ggml_type == 14);
+}
+
+void Mmq::mul_swiglu(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                     const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* xq_out,
+                     int64_t out_rows, float limit, void* stream) {
+    if (!swiglu_fits(ggml_type, w_rows, w_cols)) throw std::runtime_error("Mmq::mul_swiglu: not for this matrix");
+    if (n <= 0 || max_rows <= 0) return;
+    const auto* xh = reinterpret_cast<const sycl::half*>(static_cast<const uint8_t*>(xq) + xq_halves_at(total_rows, w_cols));
+    const int64_t ff = w_rows / 2;
+    Swi sw;
+    sw.yh = reinterpret_cast<sycl::half*>(static_cast<uint8_t*>(xq_out) + xq_halves_at(out_rows, ff));
+    sw.ff = int(ff);
+    sw.limit = limit;
+    const int sgs = xmx_sgs(w_rows), tok = xmx_tok(bounds ? max_rows : total_rows);
+    const int64_t most = bounds ? max_rows : total_rows;
+    auto go = [&](auto t) {
+        constexpr int T = decltype(t)::value;
+        if constexpr (T == 12 || T == 13 || T == 14) {
+            const auto* wp = static_cast<const uint8_t*>(w);
+            const int64_t* at = nullptr;
+            float* none = nullptr;
+            if (sgs == 16) mmq_xmx_swi<T, 16>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, int64_t(0), int(w_rows), int(w_cols), stream, sw);
+            else mmq_xmx_swi<T, 8>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, int64_t(0), int(w_rows), int(w_cols), stream, sw);
+        }
+    };
+    if (ggml_type == 12) go(std::integral_constant<int, 12>{});
+    else if (ggml_type == 13) go(std::integral_constant<int, 13>{});
+    else go(std::integral_constant<int, 14>{});
+}
+
+// The K formats mul_half() takes (Qwen4's experts' down: Q4_K, Q5_K, Q6_K), on mmq_xmx_r.  A change of bits (each sum
+// rounded to a half), so only with STRATA_SYCL_MOE_HALF=1.
+bool Mmq::half_fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_MOE_HALF");
+        return v && v[0] == '1';
+    }();
+    return on && xmx_on() && xmx_reg_on() && k_parts_on() && w_cols % 256 == 0 && xmx_sgs(w_rows) != 0 &&
+           (ggml_type == 12 || ggml_type == 13 || ggml_type == 14);
+}
+
+void Mmq::mul_half(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                   const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* dst_halves,
+                   int64_t ld_dst, void* stream) {
+    if (!half_fits(ggml_type, w_rows, w_cols)) throw std::runtime_error("Mmq::mul_half: not for this matrix");
+    if (n <= 0 || max_rows <= 0) return;
+    const auto* xh = reinterpret_cast<const sycl::half*>(static_cast<const uint8_t*>(xq) + xq_halves_at(total_rows, w_cols));
+    Swi sw;
+    sw.dh = static_cast<sycl::half*>(dst_halves);
+    const int sgs = xmx_sgs(w_rows), tok = xmx_tok(bounds ? max_rows : total_rows);
+    const int64_t most = bounds ? max_rows : total_rows;
+    auto go = [&](auto t) {
+        constexpr int T = decltype(t)::value;
+        const auto* wp = static_cast<const uint8_t*>(w);
+        const int64_t* at = nullptr;
+        float* none = nullptr;
+        if (sgs == 16) mmq_xmx_ho<T, 16>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, ld_dst, int(w_rows), int(w_cols), stream, sw);
+        else if (sgs == 8) mmq_xmx_ho<T, 8>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, ld_dst, int(w_rows), int(w_cols), stream, sw);
+        else mmq_xmx_ho<T, 4>(tok, wp, at, stride, n, xh, bounds, ids, total_rows, most, none, ld_dst, int(w_rows), int(w_cols), stream, sw);
+    };
+    if (ggml_type == 12) go(std::integral_constant<int, 12>{});
+    else if (ggml_type == 13) go(std::integral_constant<int, 13>{});
+    else go(std::integral_constant<int, 14>{});
 }
 
 void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,

@@ -25,6 +25,8 @@ HEADERS = [
     "src/poly/inkling2_kernels.hpp",
     "src/poly/inkling2.hpp",
     "src/poly/nvfp4_x2.hpp",
+    "src/poly/qwen4_kernels.hpp",
+    "src/poly/qwen4_lm_head_sm120.hpp",
     "src/poly/engine.hpp",
 ]
 INCLUDES = [
@@ -37,6 +39,8 @@ INCLUDES = [
     "poly/inkling2_kernels.hpp",
     "poly/inkling2.hpp",
     "poly/nvfp4_x2.hpp",
+    "poly/qwen4_kernels.hpp",
+    "poly/qwen4_lm_head_sm120.hpp",
 ]
 QUERY = re.compile(r"(supported|fits|_wide$|available|_allow$)")
 QUALIFIERS = {"static", "inline", "extern", "constexpr", "[[nodiscard]]", "virtual", "explicit"}

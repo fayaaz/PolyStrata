@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 struct Args {
-    device void* p[10]; long pos;
+    device void* p[11]; long pos;
     int dim,heads,kv,rows,window,ring,whole,stride,rot,sections,kind;
     float scale,eps;
 };
@@ -80,7 +80,7 @@ kernel void poly_rope(constant Args& a [[buffer(0)]],uint head [[threadgroup_pos
     for(int i=lane;i<a.dim;i+=32) { float v=x[i];sum+=v*v; }
     float inv=rsqrt(simd_sum(sum)/a.dim+a.eps);
     int token=head/a.heads,half_rot=a.rot/2;
-    long own=(a.p[5]?*static_cast<device long*>(a.p[5]):a.pos)+token;
+    long own=(a.p[5]?(a.kind?static_cast<device long*>(a.p[5])[2*token]:(*static_cast<device long*>(a.p[5])+token)):(a.pos+token));
     for(int i=lane;i<a.dim;i+=32) {
         float value=x[i]*inv*(w?w[i]:1.0f);
         if(i<a.rot) {
@@ -167,12 +167,16 @@ kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* par
         if(used==1) {
             if(splits>1) {
                 device float* run=static_cast<device float*>(a.p[9])+(head0*splits+group.z)*(a.dim+2);
-                if(!lane) { run[0]=maximum;run[1]=denom; }
+                if(!lane) { run[0]=denom>0.0f?maximum:-INFINITY;run[1]=denom; }
                 for(int d=lane;d<a.dim;d+=32) run[2+d]=acc[d/32];
             } else {
                 device float* out=static_cast<device float*>(a.p[3])+head0*a.dim;
-                const float inv_d=1.0f/denom;
+                const float inv_d=denom>0.0f?1.0f/denom:0.0f;
                 for(int d=lane;d<a.dim;d+=32) out[d]=acc[d/32]*inv_d;
+                if(a.p[10] && !lane) {
+                    device float* ml=static_cast<device float*>(a.p[10])+2*head0;
+                    ml[0]=denom>0.0f?maximum:-INFINITY;ml[1]=denom;
+                }
             }
             return;
         }
@@ -188,11 +192,15 @@ kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* par
             float top=-INFINITY,total=0.0f;
             float w[16];
             for(uint g=0;g<used;++g) top=max(top,m[g]);
-            for(uint g=0;g<used;++g) { w[g]=exp(m[g]-top); total+=l[g]*w[g]; }
+            for(uint g=0;g<used;++g) { w[g]=l[g]>0.0f?exp(m[g]-top):0.0f; total+=l[g]*w[g]; }
             device float* run=splits>1?static_cast<device float*>(a.p[9])+(head0*splits+group.z)*(a.dim+2):nullptr;
             device float* out=static_cast<device float*>(a.p[3])+head0*a.dim;
-            if(run && !lane) { run[0]=top;run[1]=total; }
-            const float inv_t=1.0f/total;
+            if(run && !lane) { run[0]=total>0.0f?top:-INFINITY;run[1]=total; }
+            else if(!run && a.p[10] && !lane) {
+                device float* ml=static_cast<device float*>(a.p[10])+2*head0;
+                ml[0]=total>0.0f?top:-INFINITY;ml[1]=total;
+            }
+            const float inv_t=total>0.0f?1.0f/total:0.0f;
             for(int d=lane;d<a.dim;d+=32) {
                 float sum=0.0f;
                 for(uint g=0;g<used;++g) sum=fma(v[ulong(g)*a.dim+d],w[g],sum);
@@ -244,11 +252,16 @@ kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* par
         for(int hp=0;hp<nh_tile;++hp) {
             if(splits>1) {
                 device float* run=static_cast<device float*>(a.p[9])+((head0+hp)*splits+group.z)*(a.dim+2);
-                if(!lane) { run[0]=maximum[hp];run[1]=denom[hp]; }
+                if(!lane) { run[0]=denom[hp]>0.0f?maximum[hp]:-INFINITY;run[1]=denom[hp]; }
                 for(int d=lane;d<a.dim;d+=32) run[2+d]=acc[hp][d/32];
             } else {
                 device float* out=static_cast<device float*>(a.p[3])+(head0+hp)*a.dim;
-                for(int d=lane;d<a.dim;d+=32) out[d]=acc[hp][d/32]/denom[hp];
+                const float inv_d=denom[hp]>0.0f?1.0f/denom[hp]:0.0f;
+                for(int d=lane;d<a.dim;d+=32) out[d]=acc[hp][d/32]*inv_d;
+                if(a.p[10] && !lane) {
+                    device float* ml=static_cast<device float*>(a.p[10])+2*(head0+hp);
+                    ml[0]=denom[hp]>0.0f?maximum[hp]:-INFINITY;ml[1]=denom[hp];
+                }
             }
         }
         return;
@@ -266,15 +279,26 @@ kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* par
     for(int hp=int(sg);hp<nh_tile;hp+=int(groups)) {
         float top=-INFINITY,total=0;
         for(uint g=0;g<used;++g) top=max(top,m[ulong(hp)*used+g]);
-        for(uint g=0;g<used;++g) total+=l[ulong(hp)*used+g]*exp(m[ulong(hp)*used+g]-top);
+        for(uint g=0;g<used;++g) {
+            const float lg=l[ulong(hp)*used+g];
+            if(lg>0.0f) total+=lg*exp(m[ulong(hp)*used+g]-top);
+        }
         device float* run=splits>1?static_cast<device float*>(a.p[9])+((head0+hp)*splits+group.z)*(a.dim+2):nullptr;
         device float* out=static_cast<device float*>(a.p[3])+(head0+hp)*a.dim;
-        if(run && !lane) { run[0]=top;run[1]=total; }
+        if(run && !lane) { run[0]=total>0.0f?top:-INFINITY;run[1]=total; }
+        else if(!run && a.p[10] && !lane) {
+            device float* ml=static_cast<device float*>(a.p[10])+2*(head0+hp);
+            ml[0]=total>0.0f?top:-INFINITY;ml[1]=total;
+        }
+        const float inv_t=total>0.0f?1.0f/total:0.0f;
         for(int d=lane;d<a.dim;d+=32) {
             float sum=0;
-            for(uint g=0;g<used;++g) sum+=v[(ulong(hp)*used+g)*a.dim+d]*exp(m[ulong(hp)*used+g]-top);
+            for(uint g=0;g<used;++g) {
+                const float lg=l[ulong(hp)*used+g];
+                if(lg>0.0f) sum+=v[(ulong(hp)*used+g)*a.dim+d]*exp(m[ulong(hp)*used+g]-top);
+            }
             if(run) run[2+d]=sum;
-            else out[d]=sum/total;
+            else out[d]=sum*inv_t;
         }
     }
 }
@@ -294,7 +318,11 @@ kernel void poly_attention_join(constant Args& a [[buffer(0)]],uint2 group [[thr
         w[s]=ws;
         total+=den*ws;
     }
-    const float inv_total=1.0f/total;
+    if(a.p[10] && !lane) {
+        device float* ml=static_cast<device float*>(a.p[10])+2*(ulong(t)*a.heads+h);
+        ml[0]=total>0.0f?top:-INFINITY;ml[1]=total;
+    }
+    const float inv_total=total>0.0f?1.0f/total:0.0f;
     for(int d=lane;d<a.dim;d+=32) {
         float sum=0;
         for(int s=0;s<splits;++s) if(w[s]!=0.0f) sum+=run[s*n+2+d]*w[s];
@@ -304,3 +332,177 @@ kernel void poly_attention_join(constant Args& a [[buffer(0)]],uint2 group [[thr
 template [[host_name("poly_attention")]] kernel decltype(poly_attention<32,1>) poly_attention<32,1>;
 template [[host_name("poly_attention_128")]] kernel decltype(poly_attention<4,4>) poly_attention<4,4>;
 template [[host_name("poly_attention_256")]] kernel decltype(poly_attention<8,1>) poly_attention<8,1>;
+
+// Vectorized 64-bit coalesced uint2 + single-scale Q8_0 GQA-4 attention for dim == 256.
+// Eliminates 4x redundant K/V reads and 8x redundant scale/byte loads vs poly_attention<8,1>.
+kernel void poly_attention_256_q8_g4(constant Args& a [[buffer(0)]], threadgroup float* part [[threadgroup(0)]],
+                                     uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float sq[4][256];
+    const int per_kv = a.heads / a.kv;
+    const int n_gqa = (per_kv + 3) / 4;
+    const int kh = int(group.x) / n_gqa;
+    const int gt = int(group.x) % n_gqa;
+    const int hp0 = gt * 4;
+    const int nh_tile = min(4, per_kv - hp0);
+    const int t = int(group.y);
+    const ulong head0 = ulong(t) * ulong(a.heads) + ulong(kh * per_kv + hp0);
+    const long start = a.p[4] ? *static_cast<device long*>(a.p[4]) : a.pos;
+    const long own = start + t;
+    long lo = a.window > 0 ? max(0L, own - a.window + 1) : 0;
+    long hi = a.whole ? start + a.rows - 1 : own;
+    const int splits = max(a.stride, 1);
+    if (splits > 1) {
+        const long span = max((hi - lo + splits) / splits, 32L);
+        const long first = lo + long(group.z) * span;
+        hi = min(hi, first + span - 1);
+        lo = first;
+        if (lo > hi) {
+            if (sg == 0u && lane == 0u) {
+                for (int hp = 0; hp < nh_tile; ++hp) {
+                    device float* run = static_cast<device float*>(a.p[9]) + ((head0 + ulong(hp)) * ulong(splits) + ulong(group.z)) * 258ul;
+                    run[0] = -INFINITY;
+                    run[1] = 0.0f;
+                }
+            }
+            return;
+        }
+    }
+    const long per = splits > 1 ? 8 : 128;
+    const uint used = uint(clamp((hi - lo + per) / per, 1L, long(groups)));
+    const uint tid = sg * 32u + lane;
+    const uint nthreads = groups * 32u;
+    for (int i = int(tid); i < nh_tile * 256; i += int(nthreads)) {
+        sq[i >> 8][i & 255] = static_cast<device const float*>(a.p[0])[head0 * 256ul + ulong(i)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (used == 1u && sg != 0u) return;
+
+    device const char* kc = static_cast<device const char*>(a.p[5]);
+    device const half* ks = static_cast<device const half*>(a.p[6]);
+    device const char* vc = static_cast<device const char*>(a.p[7]);
+    device const half* vs = static_cast<device const half*>(a.p[8]);
+
+    const uint d0 = lane * 8u;
+    const uint sb = lane >> 2u;
+    float4 q0[4], q1[4];
+    float4 acc0[4], acc1[4];
+    float maximum[4], denom[4];
+#pragma clang loop unroll(full)
+    for (int hp = 0; hp < 4; ++hp) {
+        maximum[hp] = -INFINITY;
+        denom[hp] = 0.0f;
+        acc0[hp] = float4(0.0f);
+        acc1[hp] = float4(0.0f);
+        if (hp < nh_tile) {
+            q0[hp] = *reinterpret_cast<threadgroup const float4*>(&sq[hp][d0]);
+            q1[hp] = *reinterpret_cast<threadgroup const float4*>(&sq[hp][d0 + 4u]);
+        } else {
+            q0[hp] = float4(0.0f);
+            q1[hp] = float4(0.0f);
+        }
+    }
+
+    for (long p = lo + long(sg); sg < used && p <= hi; p += long(used)) {
+        const ulong row_kv = ulong(a.ring ? p % a.ring : p) * ulong(a.kv) + ulong(kh);
+        const ulong off_c = row_kv * 256ul + ulong(d0);
+        const ulong off_s = row_kv * 8ul + ulong(sb);
+        const uint2 kw = *reinterpret_cast<device const uint2*>(kc + off_c);
+        const float ksc = float(ks[off_s]);
+        const float4 k0 = float4(as_type<char4>(kw.x)) * ksc;
+        const float4 k1 = float4(as_type<char4>(kw.y)) * ksc;
+
+        float keep[4], weight[4];
+#pragma clang loop unroll(full)
+        for (int hp = 0; hp < 4; ++hp) {
+            if (hp >= nh_tile) break;
+            const float s = simd_sum(dot(q0[hp], k0) + dot(q1[hp], k1)) * a.scale;
+            const float next = max(maximum[hp], s);
+            keep[hp] = exp(maximum[hp] - next);
+            weight[hp] = exp(s - next);
+            denom[hp] = fma(denom[hp], keep[hp], weight[hp]);
+            maximum[hp] = next;
+        }
+
+        const uint2 vw = *reinterpret_cast<device const uint2*>(vc + off_c);
+        const float vsc = float(vs[off_s]);
+        const float4 v0 = float4(as_type<char4>(vw.x)) * vsc;
+        const float4 v1 = float4(as_type<char4>(vw.y)) * vsc;
+#pragma clang loop unroll(full)
+        for (int hp = 0; hp < 4; ++hp) {
+            if (hp >= nh_tile) break;
+            const float kp = keep[hp], wt = weight[hp];
+            acc0[hp] = fma(float4(wt), v0, acc0[hp] * kp);
+            acc1[hp] = fma(float4(wt), v1, acc1[hp] * kp);
+        }
+    }
+
+    if (used == 1u) {
+        for (int hp = 0; hp < nh_tile; ++hp) {
+            if (splits > 1) {
+                device float* run = static_cast<device float*>(a.p[9]) + ((head0 + ulong(hp)) * ulong(splits) + ulong(group.z)) * 258ul;
+                if (lane == 0u) { run[0] = denom[hp] > 0.0f ? maximum[hp] : -INFINITY; run[1] = denom[hp]; }
+                *reinterpret_cast<device packed_float4*>(run + 2u + d0)      = packed_float4(acc0[hp]);
+                *reinterpret_cast<device packed_float4*>(run + 2u + d0 + 4u) = packed_float4(acc1[hp]);
+            } else {
+                device float* out = static_cast<device float*>(a.p[3]) + (head0 + ulong(hp)) * 256ul;
+                const float inv_d = denom[hp] > 0.0f ? 1.0f / denom[hp] : 0.0f;
+                *reinterpret_cast<device packed_float4*>(out + d0)      = packed_float4(acc0[hp] * inv_d);
+                *reinterpret_cast<device packed_float4*>(out + d0 + 4u) = packed_float4(acc1[hp] * inv_d);
+                if (a.p[10] && lane == 0u) {
+                    device float* ml = static_cast<device float*>(a.p[10]) + 2ul * (head0 + ulong(hp));
+                    ml[0] = denom[hp] > 0.0f ? maximum[hp] : -INFINITY;
+                    ml[1] = denom[hp];
+                }
+            }
+        }
+        return;
+    }
+
+    threadgroup float* m = part;
+    threadgroup float* l = part + nh_tile * used;
+    threadgroup float* v = part + ((2u * uint(nh_tile) * used + 3u) & ~3u);
+    if (sg < used) {
+        for (int hp = 0; hp < nh_tile; ++hp) {
+            if (lane == 0u) { m[ulong(hp) * used + sg] = maximum[hp]; l[ulong(hp) * used + sg] = denom[hp]; }
+            threadgroup float* vp = v + (ulong(hp) * used + sg) * 256ul;
+            *reinterpret_cast<threadgroup float4*>(vp + d0)      = acc0[hp];
+            *reinterpret_cast<threadgroup float4*>(vp + d0 + 4u) = acc1[hp];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int hp = int(sg); hp < nh_tile; hp += int(groups)) {
+        float top = -INFINITY, total = 0.0f;
+        float w[16];
+        for (uint g = 0u; g < used; ++g) top = max(top, m[ulong(hp) * used + g]);
+        for (uint g = 0u; g < used; ++g) {
+            const float lg = l[ulong(hp) * used + g];
+            w[g] = lg > 0.0f ? exp(m[ulong(hp) * used + g] - top) : 0.0f;
+            total += lg * w[g];
+        }
+        device float* run = splits > 1 ? (static_cast<device float*>(a.p[9]) + ((head0 + ulong(hp)) * ulong(splits) + ulong(group.z)) * 258ul) : nullptr;
+        device float* out = static_cast<device float*>(a.p[3]) + (head0 + ulong(hp)) * 256ul;
+        if (run && lane == 0u) { run[0] = total > 0.0f ? top : -INFINITY; run[1] = total; }
+        else if (!run && a.p[10] && lane == 0u) {
+            device float* ml = static_cast<device float*>(a.p[10]) + 2ul * (head0 + ulong(hp));
+            ml[0] = total > 0.0f ? top : -INFINITY;
+            ml[1] = total;
+        }
+        const float inv_t = total > 0.0f ? 1.0f / total : 0.0f;
+        float4 s0 = float4(0.0f), s1 = float4(0.0f);
+        for (uint g = 0u; g < used; ++g) {
+            if (w[g] != 0.0f) {
+                threadgroup const float* vp = v + (ulong(hp) * used + g) * 256ul;
+                s0 = fma(*reinterpret_cast<threadgroup const float4*>(vp + d0),      w[g], s0);
+                s1 = fma(*reinterpret_cast<threadgroup const float4*>(vp + d0 + 4u), w[g], s1);
+            }
+        }
+        if (run) {
+            *reinterpret_cast<device packed_float4*>(run + 2u + d0)      = packed_float4(s0);
+            *reinterpret_cast<device packed_float4*>(run + 2u + d0 + 4u) = packed_float4(s1);
+        } else {
+            *reinterpret_cast<device packed_float4*>(out + d0)      = packed_float4(s0 * inv_t);
+            *reinterpret_cast<device packed_float4*>(out + d0 + 4u) = packed_float4(s1 * inv_t);
+        }
+    }
+}

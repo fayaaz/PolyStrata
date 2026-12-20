@@ -150,8 +150,9 @@ HF_REVISIONS = {
     "ornith-ai/Ornith-1.5-122B": "dfa07bab90e90746ffbfc0b0cba3126eb9265de2",                              # 2026-10-20
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": "1ada08422e404aca51ab9df665f089f34c419c6b",           # 2026-10-13
     "bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF": "0025df0d03fb385344394f4e5afd73ce47da0680",
-    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                         # 2026-12-04
-    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "59927ab1c064e8e822557d052bc92023ec7e26c3",            # 2026-12-06 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
+    "unsloth/Qwen4-35B-A3B-GGUF": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",                         # 2026-12-09 (2026-12-07 MTP update)
+    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
+    "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
 }
 
@@ -201,8 +202,9 @@ def file_pin(url: str):
 
 # ModelScope (www.modelscope.cn) hosts every repository above under the same name, with the same file paths and
 # sizes, and is reachable from mainland China where huggingface.co often is not.  It serves a repository's current
-# files (no pinned revision), so a file from it is checked against the SHA-256 ModelScope publishes for it, and the
-# MTP tensors against the pinned checkpoint's own hashes (tools/mtp_fetch.py).
+# files (master, no pinned revision): pinned files (REPO_PINS) are still checked against PolyStrata's fixed SHA-256
+# (and stopped before download if ModelScope's API hash already differs); unpinned files fall back to the SHA-256
+# ModelScope publishes for them, and the MTP tensors are checked against the pinned checkpoint's own hashes (tools/mtp_fetch.py).
 # --source / STRATA_SOURCE: huggingface (what auto means), or modelscope: only when asked for (a different host
 # serving current files, not our pinned revision: setup never switches to it by itself, it recommends it, #908).
 MS_DEFAULT = "https://www.modelscope.cn"
@@ -946,8 +948,7 @@ FAMILIES = {
                 "hf": hf("unsloth/Inkling-2-Mini-GGUF") + "Mainline_Support/", "file": "Inkling-2-Mini-{q}.gguf",
                 "remote_suffix": "_file", "shards": 1,
                 "tag": "inkling-", "name": "inkling-2-mini", "engine": "poly", "vision": True, "experimental": True,
-                # the expert counts a new install starts from (docs/models/inkling.md): 31,900 tokens of this repository's
-                # prose, code, other languages and data read, 96 more written after each, on the Q4_K_XL file
+                # Initial expert counts blend Linger and generic traffic (docs/models/inkling.md).
                 "profile": "expert-profile-inkling-mini.txt",
                 # --custom-gguf takes a file of another quantization (IQ4_NL, Q4_K_M, ...) as a size of its own
                 "custom_sizes": True,
@@ -1403,35 +1404,35 @@ QWEN4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_DFLASH2_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
 QWEN4_FILES = {
     "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf":
-        (12954108000, "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"),
+        (12954108000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"),
     "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf":
-        (16161538144, "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"),
+        (16161538144, "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"),
     "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf":
-        (19360743520, "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"),
+        (19360743520, "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"),
     "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf":
-        (20516282464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+        (20516282464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
     "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf":
-        (24719106144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+        (24719106144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
     "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf":
         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
     "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf":
-        (30450999392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+        (30450999392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"),
     "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf":
-        (40530169952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
+        (40530169952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"),
     "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "mtp-Qwen4-35B-A3B-Q8_0.gguf":
-        (2006805984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+        (2006805984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
     "mmproj-BF16.gguf":
         (902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
 }
@@ -1452,17 +1453,36 @@ QWEN4_DFLASH2_FILES = {
 QWEN4_GSQ_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 QWEN4_GSQ_FILES = {
     "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf":
-        (13386391840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
+        (13386391840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
     "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf":
-        (14462927136, "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"),
+        (14462927136, "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8"),
     "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf":
-        (15537914144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"),
+        (15537914144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
     "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf":
-        (16613949728, "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"),
+        (16613949728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
     "Qwen4-35B-A3B-ngram-Q8_0.gguf":
         (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "Qwen4-35B-A3B-ngram-BF16.gguf":
         (40960917696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"),
+    "mmproj-Qwen4-35B-A3B-BF16.gguf":
+        (902822048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"),
+}
+
+# UkisAI's Swift fine-tune of Qwen4-35B-A3B in the same GSQ-RCO builds: the same tensors as ISTA-DASLab's (each file
+# 64 bytes smaller), the same mmproj, and the same Q8_0 n-gram table under its published name in ngram/ (the per-size
+# -00002-of-00002.gguf files the Hub also publishes are a 40.96 GB BF16 table: shard_url fetches the Q8_0 one instead).
+QWEN4_SWIFT_REPO = "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF"
+QWEN4_SWIFT_GSQ_FILES = {
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf":
+        (13386391776, "ede972df797c4b04be5bda5da2061659e2cd2254f02fdad20a13bde3e605c351"),
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf":
+        (14462927072, "37cf8b02c016857770d81d35972101ca27f08c6a6652ff1df576fdd6610c6ea4"),
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf":
+        (15537914080, "f16bc2bd2fec98d1b9157920e7d02cd7aa7aa5f6d7fa950d97e5a02ca3ec1a8c"),
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf":
+        (16613949664, "b1e11fac9c155611f1815ef5e7c1e5fc375a7864184326e544e711fa6b310de3"),
+    "Qwen4-35B-A3B-ngram-Q8_0.gguf_file":
+        (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
     "mmproj-Qwen4-35B-A3B-BF16.gguf":
         (902822048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"),
 }
@@ -1474,6 +1494,7 @@ QWEN4_FAMILIES = {
         "arch": "qwen4exp",
         "tag": "qwen4-",
         "name": "qwen4-35b-a3b",
+        "profile": "expert-profile-qwen4.txt",
         "about": "35B mixture-of-experts (3B active, 256 experts top-8, 40 layers + PLE n-gram table) on the "
                  "strata-poly engine; fits 16-48 GB PCs with compact thinking and tool calling",
         "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",
@@ -1528,6 +1549,7 @@ QWEN4_FAMILIES = {
         "arch": "qwen4exp",
         "tag": "qwen4-gsq-",
         "name": "qwen4-35b-a3b-gsq-rco",
+        "profile": "expert-profile-qwen4.txt",
         "about": "35B mixture-of-experts (3B active, 40 layers + PLE n-gram table) in ISTA-DASLab's 2-3 bit "
                  "GSQ-RCO builds; one model file plus a 21.8 GB n-gram table shared by every size",
         "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",
@@ -1563,6 +1585,51 @@ QWEN4_FAMILIES = {
                       "vram_beside_gb": 4.7, "ram_gb": 32},
         },
     },
+
+    # UkisAI's Swift fine-tune of the same model in the same GSQ-RCO builds: one model file plus the same 21.76 GB
+    # Q8_0 n-gram table (the file ISTA's and Unsloth's shard 2 use too), so the cross-tier sharing links one copy.
+    "qwen4-gsq-swift": {
+        "title": "Swift Qwen4-35B-A3B GSQ-RCO",
+        "by": "UkisAI",
+        "engine": "poly",
+        "arch": "qwen4exp",
+        "tag": "qwen4-gsq-swift-",
+        "name": "swift-qwen4-35b-a3b-gsq-rco",
+        "about": "35B mixture-of-experts (3B active, 40 layers + PLE n-gram table), UkisAI's Swift fine-tune, in "
+                 "ISTA-DASLab's 2-3 bit GSQ-RCO builds; one model file plus a 21.8 GB n-gram table shared by every size",
+        "license": "Apache 2.0: https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        "hf": hf(QWEN4_SWIFT_REPO),
+        "file": "Swift-Qwen4-35B-A3B-GSQ-RCO-{q}-0000{i}-of-00002.gguf",
+        "shards": 2,
+        "shard2_file": "Qwen4-35B-A3B-ngram-Q8_0.gguf_file",
+        "shard2_hf": hf(QWEN4_SWIFT_REPO) + "ngram/",
+        "mmproj_hf": hf(QWEN4_SWIFT_REPO),
+        "mmproj": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        "vision_gb": 0.9,
+        "vision_vram_gb": 1.6,
+        "dflash2_repo": QWEN4_DFLASH2_REPO,
+        "dflash2_hf": hf(QWEN4_DFLASH2_REPO),
+        "dflash2_files": QWEN4_DFLASH2_FILES,
+        "sha256": QWEN4_SWIFT_GSQ_FILES,
+        "vision": True,
+        "windows": True,
+        "custom_sizes": True,
+        "rec": ("IQ3_XXS", "IQ3_S", "Q2_K_XL", "IQ2_S"),
+        "models": {
+            "IQ2_S": {"about": "2.75 bits per weight, the smallest; 13.4 GB model file",
+                      "download_gb": 35.1, "arena_gb": 10.08, "dense_gb": 3.30, "ple_gb": 21.76,
+                      "vram_beside_gb": 4.0, "ram_gb": 16},
+            "Q2_K_XL": {"about": "3.00 bits per weight, a little more headroom for 8-12 GB cards",
+                        "download_gb": 36.2, "arena_gb": 11.08, "dense_gb": 3.37, "ple_gb": 21.76,
+                        "vram_beside_gb": 4.2, "ram_gb": 20},
+            "IQ3_XXS": {"about": "3.25 bits per weight, the recommended size",
+                        "download_gb": 37.3, "arena_gb": 12.11, "dense_gb": 3.42, "ple_gb": 21.76,
+                        "vram_beside_gb": 4.5, "ram_gb": 24},
+            "IQ3_S": {"about": "3.50 bits per weight, the largest of the four",
+                      "download_gb": 38.4, "arena_gb": 13.12, "dense_gb": 3.48, "ple_gb": 21.76,
+                      "vram_beside_gb": 4.7, "ram_gb": 32},
+        },
+    },
 }
 
 # Every model file PolyStrata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
@@ -1577,6 +1644,7 @@ REPO_PINS = {
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
     QWEN4_REPO: QWEN4_FILES,
     QWEN4_GSQ_REPO: QWEN4_GSQ_FILES,
+    QWEN4_SWIFT_REPO: QWEN4_SWIFT_GSQ_FILES,
     QWEN4_DFLASH2_REPO: QWEN4_DFLASH2_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
@@ -4316,6 +4384,12 @@ def download(url, dst: Path, what=None):
     meta = ms_meta(*ms) if ms is not None else None
     if not total:                                  # published size also governs partial-file completion
         total = pin[0] if pin else (meta[0] if meta else 0)
+    if ms is not None and pin and meta and meta[1] and meta[1].lower() != pin[1].lower():
+        fail(f"{what or dst.name} on ModelScope master does not match the pinned SHA-256 "
+             f"(ModelScope publishes {meta[1].lower()}, PolyStrata expects {pin[1].lower()})",
+             "ModelScope serves the repository's current master revision rather than PolyStrata's pinned commit; "
+             "update PolyStrata (UPDATE.bat / git pull), or run setup with --source huggingface "
+             "(which resolves the pinned commit) or --gguf-dir")
     if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
         fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {pin[0]:,}",
              "update PolyStrata (the file there has changed since this version pinned it)")
@@ -4387,7 +4461,7 @@ def whole_shard(s: Path) -> bool:
         return False
 
 
-def mark_whole_unless_pinned(shards, hf: str | None, own: bool) -> None:
+def mark_whole_unless_pinned(shards, hf: str | None, own: bool, url_for=None) -> None:
     """#173's finish mark for a file copied in by hand (it has the length its own tensor directory says), except a file with a pinned SHA-256 (#4088).
 
     A run that stopped between the rename of a finished .part and the end of verify_sha256 leaves a full-length shard with no mark. Marking it "whole"
@@ -4395,11 +4469,13 @@ def mark_whole_unless_pinned(shards, hf: str | None, own: bool) -> None:
     was written again by the next run). For a file the pin table names, leave it unmarked: download() takes its "finished by an older setup (no mark
     yet), or stopped before the check" path, hashes it, repairs the damaged parts and writes the finish mark itself. `own` is --gguf-dir: a person's
     own file is not a download and is not hash-checked here either way, so it keeps the mark; so does a file the pin table does not name, and every file of a
-    family with no Hugging Face folder of its own (`hf` None: the NVFP4 families download a file list, not shards)."""
+    family with no Hugging Face folder of its own (`hf` None: the NVFP4 families download a file list, not shards). `url_for` resolves each shard's
+    download URL when a family stores a shard under another remote name or folder (such as GSQ-RCO's shared ngram/ table)."""
     for s in shards:
         if not (s.exists() and not done(s) and whole_shard(s)):
             continue
-        if not own and hf is not None and file_pin(hf + s.name) is not None:
+        url = url_for(s.name) if url_for is not None else (hf + s.name if hf is not None else None)
+        if not own and url is not None and file_pin(url) is not None:
             continue
         try:
             mark(s, "whole (checked against its own tensor directory)")
@@ -7818,7 +7894,7 @@ def bat_arg(x) -> str:
     return '"' + s.replace('"', '\\"') + '"' if (" " in s or '"' in s) else s
 
 
-def cmake_build(src, bdir, target, defs, vcvars, bat_name):
+def cmake_build(src, bdir, target, defs, vcvars, bat_name, *, jobs=None):
     """`target`: one CMake target, or a list of them (one `--target` each: the Windows HIP engine builds `strata` and
     `strata-device` together, as tools/hip/build_windows.bat does)."""
     acquisition.require("a compile (cmake)")
@@ -7829,10 +7905,21 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), PolyStrata's nvcc compiles
     # too, and sccache stops them at the fatbinary step ("Could not open input file 'device.ptx'"). Off here; a -DGGML_CCACHE in defs wins.
     targets = [target] if isinstance(target, str) else list(target)
+    if jobs is None:
+        n_jobs = max(2, (os.cpu_count() or 4) // 2)
+    else:
+        if isinstance(jobs, bool):
+            raise ValueError(f"jobs must be a positive integer, got {jobs!r}")
+        try:
+            n_jobs = int(jobs)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"jobs must be a positive integer, got {jobs!r}") from exc
+        if n_jobs < 1:
+            raise ValueError(f"jobs must be >= 1, got {jobs!r}")
     conf = [cmake, "-G", "Ninja", *forward_slash_defs([f"-DCMAKE_MAKE_PROGRAM={ninja}"]), "-S", str(src), "-B", str(bdir),
             *toolkit_change_undefs(bdir, defs), "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CCACHE=OFF", *cached_compiler(bdir, defs)]
     build = [cmake, "--build", str(bdir), *[x for t in targets for x in ("--target", t)],
-             "-j", str(max(2, (os.cpu_count() or 4) // 2))]
+             "-j", str(n_jobs)]
     # A failed build is tried once more: CUDA 13.0's ptxas now and then fails to parse a PTX file it just wrote, and
     # the same command then gets past it (issue #45); a second attempt only compiles what is still missing.
     if WIN:
@@ -7855,7 +7942,10 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
             run(build)
 
 
-ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata-ggml")
+ENGINE_SOURCES = (
+    "CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata-ggml",
+    "third_party/xgrammar",
+)
 VISION_SOURCES = ("tools/vision", "third_party/stb")     # the reader's own tower and the picture decoder it compiles
 
 
@@ -8904,19 +8994,28 @@ def choices_from_config(cfg_path: Path) -> dict:
                 vis is None or int(val("--vram-reserve-mib")) != VISION["gpu"]["reserve_mib"]) else None}
 
 
+def _calibration_match(ch: dict, model: str | None, family: str | None) -> bool:
+    if model and (not ch["model"] or ch["model"].casefold() != model.casefold()):
+        return False
+    if family and (not ch["family"] or ch["family"].casefold() != family.casefold()):
+        return False
+    return True
+
+
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
     skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)
-    if not (model or family):
-        return [c for c in have if choices_from_config(c)["family"] not in skip]
-    out = []
-    for c in have:
-        ch = choices_from_config(c)
-        if ch["family"] in skip:                         # the tuning measures Flash-Next's engine settings
-            continue
-        if (not model or ch["model"] == model) and (not family or ch["family"] == family):
-            out.append(c)
-    return out
+    return [c for c in have
+            if (ch := choices_from_config(c))["family"] not in skip and _calibration_match(ch, model, family)]
+
+
+def prepare_expert_profile(pack: Path, shipped: str | None) -> Path:
+    """Seed a new pack once. The engine updates its own copy as it routes."""
+    profile = pack / "expert-profile.txt"
+    if shipped and not profile.exists():
+        pack.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "data" / shipped, profile)
+    return profile
 
 
 def find_in(roots: list, rel: str):
@@ -9408,6 +9507,83 @@ def detached_head(git: str, repo: Path) -> bool:
     return r.returncode == 1
 
 
+_POLY_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-poly\.(\d+)(?:-[A-Za-z0-9.]+)?$")
+_POLY_STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-poly\.(\d+)$")
+
+
+def poly_release_tag_key(tag: str) -> tuple[int, int, int, int, int] | None:
+    """Sortable version tuple for a PolyStrata release tag (e.g. `v0.2.20-poly.15`), or None.
+    Stable tags sort ahead of pre-release tags of the same number (e.g. `-poly.16` > `-poly.16-rc.2`)."""
+    m = _POLY_RELEASE_TAG_RE.match(tag.strip())
+    if not m:
+        return None
+    stable = 1 if _POLY_STABLE_TAG_RE.match(tag.strip()) else 0
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), stable)
+
+
+def current_poly_release_tag(git: str, repo: Path) -> str | None:
+    """Highest PolyStrata release tag pointing at HEAD (e.g. `v0.2.20-poly.15`), or None."""
+    tags = [t.strip() for t in git_out(git, repo, "tag", "--points-at", "HEAD").splitlines() if t.strip()]
+    matched = [(poly_release_tag_key(t), t) for t in tags]
+    matched = [(k, t) for k, t in matched if k is not None]
+    if not matched:
+        return None
+    matched.sort()
+    return matched[-1][1]
+
+
+def latest_local_poly_release_tag(git: str, repo: Path) -> str | None:
+    """Highest stable PolyStrata release tag (`vX.Y.Z-poly.N`, excluding pre-releases like `-rc.1`) in local git refs."""
+    tags = [t.strip() for t in git_out(git, repo, "tag", "-l", "v*-poly.*").splitlines() if t.strip()]
+    matched = [(poly_release_tag_key(t), t) for t in tags if _POLY_STABLE_TAG_RE.match(t)]
+    matched = [(k, t) for k, t in matched if k is not None]
+    if not matched:
+        return None
+    matched.sort()
+    return matched[-1][1]
+
+
+def update_pull_release_tag(git: str, repo: Path, tag: str, argv: list) -> int | None:
+    """#797: when a clone is checked out on a PolyStrata release tag (as setup advises when `main` is ahead of the
+    latest release), `--update` fetches tags, advances to any newer stable release tag, and lets update_install()
+    proceed instead of bouncing the user back to `main` in a loop."""
+    say(f"  Checking for newer PolyStrata releases (currently on {tag}) ...")
+    r = subprocess.run([git, "-C", str(repo), "fetch", "-q", "--tags", "origin"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        for line in ((r.stdout or "") + (r.stderr or "")).splitlines():
+            if line.strip():
+                say("  " + line.rstrip())
+        warn("could not check for newer releases; checking this release's engine and settings ...")
+        return None
+    latest = poly_latest_release_tag(POLY_PREBUILT_URL)
+    if not latest or not _POLY_STABLE_TAG_RE.match(latest) or not git_out(git, repo, "rev-parse", "--verify", "-q", f"refs/tags/{latest}^{{commit}}"):
+        latest = latest_local_poly_release_tag(git, repo)
+    cur_key = poly_release_tag_key(tag)
+    new_key = poly_release_tag_key(latest) if latest else None
+    if latest and cur_key is not None and new_key is not None and new_key > cur_key:
+        if git_out(git, repo, "status", "--porcelain", "--untracked-files=no"):
+            say()
+            say(f"  Newer release {latest} is available, but you have local changes to tracked files here:")
+            say('  nothing was updated. "git status" lists them.')
+            return 1
+        before = git_out(git, repo, "rev-parse", "HEAD")
+        co = subprocess.run([git, "-C", str(repo), "checkout", "-q", "--detach", f"refs/tags/{latest}"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if co.returncode != 0:
+            for line in ((co.stdout or "") + (co.stderr or "")).splitlines():
+                if line.strip():
+                    say("  " + line.rstrip())
+            say(f"  Could not switch to release {latest}: nothing was updated.")
+            return 1
+        say(f"  Got PolyStrata release {latest}" + pull_summary(git, repo, before) + ".")
+        here = Path(__file__).resolve()
+        new = here if here.is_file() else repo / "terminal" / "setup.py"
+        return subprocess.call([sys.executable, str(new), *argv], cwd=str(new.parent), env={**os.environ, PULLED_ENV: "1"})
+    say(f"  PolyStrata is up to date on release {tag}.")
+    return None
+
+
 def pull_onto_new_history(git: str, repo: Path) -> int:
     """`git pull --ff-only` failed. A clone made before the history was rewritten on 2026-10-06 (#1276) has no commit in common with
     origin/main: it is moved to the new history when nothing tracked was changed, its old commits kept in a backup branch.  Any other
@@ -9487,6 +9663,9 @@ def update_pull(argv: list) -> int | None:
         say(f'  "git pull" here yourself, then run {"START-HERE.bat --update" if WIN else "./setup.sh --update"} again.')
         return 1
     if detached_head(git, repo):
+        poly_tag = current_poly_release_tag(git, repo)
+        if poly_tag:
+            return update_pull_release_tag(git, repo, poly_tag, argv)
         say()
         say("  This folder is on a fixed release, not a branch: run  git checkout main  here, then the update again")
         say(f"  ({'START-HERE.bat --update' if WIN else './setup.sh --update'}). Nothing was updated.")
@@ -10513,15 +10692,17 @@ def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
 POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "kolibri", "flint", "lfm25", "inkling"),
            "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
 FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/models/inkling.md); it is not on AMD
-NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs an NVIDIA CUDA card from Ampere (SM80) on; Qwen4 only
+NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs NVIDIA CUDA SM80+ or Apple Silicon (Metal); Qwen4 only
 
 
 def poly_kv_card(kv, gpu, hip) -> bool:
-    """Whether this card can hold the attention caches as `kv`: fp8 and nvfp4/fp4 need NVIDIA CUDA SM80+ (not HIP or Metal)."""
+    """Whether this card can hold the attention caches as `kv`: fp8 needs NVIDIA CUDA SM80+ (not HIP or Metal); nvfp4/fp4 runs on NVIDIA CUDA SM80+ and Apple Silicon (Metal), not HIP."""
     if kv not in ("fp8", "nvfp4", "fp4"):
         return True
-    if hip or sys.platform == "darwin":
+    if hip:
         return False
+    if sys.platform == "darwin":
+        return kv in ("nvfp4", "fp4")
     min_arch = FP8_KV_MIN_ARCH if kv == "fp8" else NVFP4_KV_MIN_ARCH
     try:
         return int(gpu["arch"]) >= min_arch
@@ -10531,7 +10712,7 @@ STRATA_KV = ("int8", "q4_0", "k8v4")
 # the strata-poly families --kv-streaming on gives --kv-resident (their engine streams the attention caches from RAM)
 POLY_KV_STREAMING = ("ornith122", "ornith", "qwen36", "tiel")
 # the strata-poly families that support opt-in BasinKV sparse KV-cache offload & lookahead prefetch (CUDA/HIP)
-POLY_BASINKV = ("ornith122", "ornith", "qwen36", "groot", "tiel", "clover", "qwen4", "qwen4-gsq", "inkling")
+POLY_BASINKV = ("ornith122", "ornith", "qwen36", "groot", "tiel", "clover", "qwen4", "qwen4-gsq", "qwen4-gsq-swift", "inkling")
 # AMD UMA integrated GPUs (and UMA devices like GB10) share system DRAM with the CPU, so offloading KV blocks to host
 # RAM via BasinKV adds quantization and re-staging overhead without freeing discrete VRAM (see #489).
 POLY_UMA_IGPU_ARCHS = frozenset({"gfx1103", "gfx1150", "gfx1151", "gfx1152"})
@@ -10729,24 +10910,35 @@ def poly_latest_release_tag(base: str) -> str | None:
         return None
 
 
-def poly_prebuilt_miss_note(base: str, err: BaseException) -> None:
-    """#516: when a GitHub release returns HTTP 404 for this checkout's source hash (e.g. `main` has commits ahead
-    of the latest release), explain why and print the 1-command release checkout before offering a local compile."""
+_IN_POLY_UPDATE = False
+
+
+def poly_prebuilt_miss_note(base: str, err: BaseException, *, for_update: bool | None = None) -> None:
+    """#516/#797: when a GitHub release returns HTTP 404 for this checkout's source hash (e.g. `main` has commits ahead
+    of the latest release), explain why and print the release checkout command before offering a local compile.
+    During `--update` (existing installs), name `--update` rather than plain `START-HERE.bat` because starting an
+    installed model forbids downloads (acquisition.forbidden())."""
     if not (isinstance(err, urllib.error.HTTPError) and err.code == 404):
         return
     if release_of(base) is None:
         return
     tag = poly_latest_release_tag(base)
-    run_cmd = "START-HERE.bat" if WIN else "./setup.sh"
+    updating = _IN_POLY_UPDATE if for_update is None else bool(for_update)
+    if updating:
+        run_cmd = "START-HERE.bat --update" if WIN else "./setup.sh --update"
+        action = "re-run the update"
+    else:
+        run_cmd = "START-HERE.bat" if WIN else "./setup.sh"
+        action = "re-run setup"
     if tag:
         say(f"  This checkout has engine changes newer than the latest release ({tag}).")
-        say("  To use the ready-made engine instead of compiling locally, switch to that release and re-run setup:")
+        say(f"  To use the ready-made engine instead of compiling locally, switch to that release and {action}:")
         say(f"    git checkout {tag}")
         say(f"    {run_cmd}")
     else:
         say("  This checkout has engine changes newer than the latest release.")
         say("  To use the ready-made engine instead of compiling locally, check out the latest release tag")
-        say(f"  (https://github.com/simplexai-labs/PolyStrata/releases/latest) and re-run {run_cmd}.")
+        say(f"  (https://github.com/simplexai-labs/PolyStrata/releases/latest) and {action} ({run_cmd}).")
 
 
 def get_poly_prebuilt(gpu) -> bool:
@@ -10814,8 +11006,7 @@ def get_poly_prebuilt(gpu) -> bool:
         warn(f"the ready-made strata-poly does not start on this Linux ({why}): it is compiled here instead")
         shutil.rmtree(tmp, ignore_errors=True)
         return False
-    for p in tmp.iterdir():
-        p.replace(eng / p.name)
+    install_unpacked(tmp, eng)
     shutil.rmtree(tmp, ignore_errors=True)
     ok(f"ready-made strata-poly for {', '.join(f'sm_{x}' for x in sorted(archs))} (CUDA {new.get('cuda', '?')})")
     return True
@@ -11165,6 +11356,7 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
     renamed has the old engine in its config: the engine is compiled under its new name and, with cfg_path, the
     config is moved to it."""
     eng = Path(cfg["exe"]).parent
+    global _IN_POLY_UPDATE
     renamed = eng == ROOT / OLD_ENGINE_POLY_DIR and Path(cfg["exe"]).name == OLD_POLY_EXE
     if renamed:
         eng = ROOT / ENGINE_POLY_DIR
@@ -11196,7 +11388,13 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
                     miss_key = (str(eng), "hip", tuple(hip_archs))
                     if fits and missed is not None and miss_key in missed:
                         return
-                    if not get_poly_prebuilt_hip(hip_gpu):
+                    prev_update = _IN_POLY_UPDATE
+                    _IN_POLY_UPDATE = True
+                    try:
+                        got_hip = get_poly_prebuilt_hip(hip_gpu)
+                    finally:
+                        _IN_POLY_UPDATE = prev_update
+                    if not got_hip:
                         if fits:
                             if missed is not None:
                                 missed.add(miss_key)
@@ -11230,7 +11428,13 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
                 miss_key = (str(eng), "cuda", tuple(gpu["archs"]))
                 if fits and missed is not None and miss_key in missed:
                     return
-                if not get_poly_prebuilt(gpu) and fits:
+                prev_update = _IN_POLY_UPDATE
+                _IN_POLY_UPDATE = True
+                try:
+                    got_cuda = get_poly_prebuilt(gpu)
+                finally:
+                    _IN_POLY_UPDATE = prev_update
+                if not got_cuda and fits:
                     if missed is not None:
                         missed.add(miss_key)
                     warn("the latest release has no ready-made strata-poly of this source: the one installed starts "
@@ -11614,11 +11818,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         verify_sha256(tpl, size, sha)
     # The engine counts which experts are used and writes the counts back when it stops, so its profile is a file of
     # this install's own: it starts as the counts the repository ships, or with none where it ships none.
-    profile = pack / "expert-profile.txt"
-    shipped = d.get("profile", fam.get("profile"))
-    if shipped and not profile.exists():
-        pack.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / "data" / shipped, profile)
+    profile = prepare_expert_profile(pack, d.get("profile", fam.get("profile")))
     # GLM's draft block is the model's, one for every size.  A size whose file leaves it out gets it here: the block
     # alone is downloaded, not the file it comes from.
     draft = None
@@ -13060,7 +13260,8 @@ def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
 
 
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
-    """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq) on
+    """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq,
+    qwen4-gsq-swift) on
     strata-poly: uses the standard strata-poly engine (prebuilt release archive or local --build), pinned 2-shard
     GGUFs (read natively by strata-poly with no iq_pack.py repack), shard-2 PLE / n-gram table hardlink sharing,
     optional mmproj-BF16.gguf vision encoder, optional RadixArk DFlash2 drafter (--draft-model), and
@@ -13143,7 +13344,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     if kv in ("nvfp4", "fp4"):
         kv_cards = [cards[i] for i in multi] if multi else [gpu]
         if not all(poly_kv_card(kv, c, hip) for c in kv_cards):
-            warn(f"--kv {kv} needs an NVIDIA CUDA card from Ampere (SM80) on; keeping fp16 attention caches")
+            warn(f"--kv {kv} needs an NVIDIA CUDA card from Ampere (SM80) on or Apple Silicon (Metal); keeping fp16 attention caches")
             kv = None
         else:
             kv = "nvfp4"
@@ -13187,9 +13388,9 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
                 folder, shards = cand[0].parent, cand
                 ok(f"model files found in {folder}")
                 break
-    for s in shards:
-        if s.exists() and not done(s) and whole_shard(s):
-            mark(s, "whole (checked against its own tensor directory)")
+    mark_whole_unless_pinned(shards, model_hf(fam, model) if fam.get("hf") else None,
+                             bool(a.gguf_dir) or bool(_sg),
+                             url_for=lambda name: shard_url(fam, model, name))
     have_all = all(s.exists() and (done(s) or bool(a.gguf_dir) or bool(_sg)) for s in shards)
     on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
     to_fetch = 0.0 if (a.gguf_dir or _sg or have_all) else max(md["download_gb"] - on_disk, 0.0)
@@ -13236,7 +13437,9 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
                 # (a tier of another family counts too: the GSQ-RCO builds' n-gram table is Unsloth's UD-Q6_K_XL /
                 #  UD-Q8_K_XL shard 2, and a tuple's own name matches at once when only its finish mark is there)
                 same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
-                other = [p for p in Path(a.models_dir).glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
+                cands = list(Path(a.models_dir).glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                cands += list(Path(a.models_dir).glob("qwen4-gsq-swift-*/Swift-Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                other = [p for p in cands
                          if p.name != s.name
                          and ((p.name in same_names and done(p)) or f"sha256 {pin[1]}" in (mark_text(p) or ""))]
                 if other:
@@ -13299,7 +13502,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     if not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]), "--out", str(pack)],
             env=dict(os.environ, **gguf_py_env()))
-    profile = pack / "expert-profile.txt"
+    profile = prepare_expert_profile(pack, fam.get("profile"))
     ok(f"model prepared: {pack}")
 
     step(7, "writing the start script")
@@ -13955,7 +14158,8 @@ def main() -> int:
                          "own engine (UD-Q4_K_XL and up, 32 GB of RAM or more; pictures with --vision, several "
                          "requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash on "
                          "the Strata project's own engine (SQ-64 / SQ-96 / SQ-128), qwen4 = Qwen4-35B-A3B on "
-                         "strata-poly, qwen4-gsq = the same model in ISTA-DASLab's GSQ-RCO builds (docs/models/qwen4.md)")
+                         "strata-poly, qwen4-gsq = the same model in ISTA-DASLab's GSQ-RCO builds, "
+                         "qwen4-gsq-swift = UkisAI's Swift fine-tune in the same builds (docs/models/qwen4.md)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys(
         [*MODELS, *(m for f in FAMILIES.values() for m in f.get("models", {})),
          *(m for f in PREVIEW_FAMILIES.values() for m in f["models"]),
@@ -13974,7 +14178,7 @@ def main() -> int:
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8). "
                          "For a model of strata-poly (docs/Q8_KV.md): q8_0 (half the KV cache's VRAM: Qwen3.6, Ornith, "
                          "Tiel Coder, MiniCPM-V, Kolibri, Flint, LFM2.5, Inkling 2 Mini, Qwen4), q4_0 (Qwen4), nvfp4 "
-                         "(alias fp4; Qwen4 on an NVIDIA card from Ampere on), fp8 (Inkling 2 Mini on an NVIDIA card from "
+                         "(alias fp4; Qwen4 on an NVIDIA card from Ampere on or Apple Silicon), fp8 (Inkling 2 Mini on an NVIDIA card from "
                          "Ampere on), int8 or int8k (Gemma 4), fp16 (the default)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "
@@ -14055,8 +14259,8 @@ def main() -> int:
                          "CPU instructions")
     ap.add_argument("--source", choices=SOURCES, default=None,
                     help="where the model files come from: auto (default: Hugging Face), huggingface or modelscope "
-                         "(mainland China: the same files, checked against ModelScope's published SHA-256; "
-                         "STRATA_SOURCE)")
+                         "(mainland China: the same files, checked against PolyStrata's pinned SHA-256 or "
+                         "ModelScope's published SHA-256; STRATA_SOURCE)")
     ap.add_argument("--prepare-pack", metavar="PACK_DIR",
                     help="only build the pack of the GGUF files in --gguf-dir into PACK_DIR (what `strata launch` runs for an Intel Arc card): "
                          "fetches llama.cpp's gguf-py by itself, runs tools/iq_pack.py, changes nothing else")
@@ -14129,7 +14333,7 @@ def main() -> int:
                          "experts fit on the GPU); auto: when the RAM has room for it")
     ap.add_argument("--basinkv", action="store_true",
                     help="opt-in BasinKV sparse KV-cache offload & lookahead prefetch on strata-poly (qwen36, qwen4, "
-                         "qwen4-gsq, groot, ornith, ornith122, tiel, clover, inkling; CUDA/HIP only; default off)")
+                         "qwen4-gsq, qwen4-gsq-swift, groot, ornith, ornith122, tiel, clover, inkling; CUDA/HIP only; default off")
     ap.add_argument("--basinkv-resident", type=int, default=None, metavar="N",
                     help="BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; engine default 2048)")
     ap.add_argument("--basinkv-cap", type=int, default=None, metavar="N",
@@ -14313,7 +14517,12 @@ def main() -> int:
                  + " ".join(given) + " ...")
     if have and a.calibrate and not (a.setup or a.check):
         targets = calibration_targets(have, a.model, a.family)
-        if not targets:                                # #2036: --model names a model that is not installed
+        if not targets:                                # #2036 / #601: distinguish non-calibratable installs from missing ones
+            matched = [c for c in have if _calibration_match(choices_from_config(c), a.model, a.family)]
+            if matched:
+                names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in matched}))
+                warn(f"--calibrate measures settings of the Qwen3.8-Flash-Next engine only: nothing to tune for {names}")
+                return 0
             names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in have}))
             fail(f"--calibrate: {a.model or a.family} is not installed (installed: {names})",
                  "calibrate an installed model, or set this one up first without --calibrate")
@@ -14325,8 +14534,12 @@ def main() -> int:
             for i, c in enumerate(have, 1):
                 say(f"  {i}) {json.loads(c.read_text(encoding='utf-8-sig')).get('model_name', c.stem)}")
             pick_cfg = have[int(ask("Tune which one?", [str(i) for i in range(1, len(have) + 1)], "1", a.yes)) - 1]
-        if poly_config(json.loads(pick_cfg.read_text(encoding="utf-8-sig"))):
+        pick_data = json.loads(pick_cfg.read_text(encoding="utf-8-sig"))
+        if poly_config(pick_data):
             warn("--calibrate measures settings of the Qwen engine: strata-poly has none of them, so nothing is "
+                 "tuned")
+        elif choices_from_config(pick_cfg)["family"] in (set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)):
+            warn("--calibrate measures settings of the Qwen engine: this model family has none of them, so nothing is "
                  "tuned")
         elif not calibrate_config(pick_cfg):           # #447: said again where it is not lost above the start
             say()
@@ -14996,9 +15209,9 @@ def main() -> int:
                 "--gguf-dir <their folder>.")
             if model_source() == "modelscope":
                 say(f"  Downloading from ModelScope ({ms_endpoint()}); --source huggingface downloads from Hugging Face")
-                warn("ModelScope serves the repositories' current files, not the pinned revisions: each file is checked "
-                     "against the SHA-256 ModelScope itself publishes (self-attested); the MTP tensors against the "
-                     "pinned checkpoint's own hashes")
+                warn("ModelScope serves the repositories' current files, not the pinned revisions: pinned files are "
+                     "checked against PolyStrata's fixed SHA-256 (unpinned files against the SHA-256 ModelScope "
+                     "publishes); the MTP tensors against the pinned checkpoint's own hashes")
             elif hf_endpoint() != HF_DEFAULT:
                 say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
         for s in shards:

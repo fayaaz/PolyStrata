@@ -446,6 +446,8 @@ int main(int argc, char** argv) {
     // Finite clamp + per-expert gate/up scales check on IQ2_XS and Q4_K.
     run_case({17, 17, "IQ2_XS(clamp+sc)"}, 512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
     run_case({12, 12, "Q4_K(clamp+sc)"},   512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
+    // Wide batch grouping check: rr=96 (NTH=128) and rr=144 (NTH=256, kMaxGroupSlots=255).
+    run_case({17, 17, "IQ2_XS(grp256)"},   512, 256, 16, 8, {12, 18}, inf, false, rng, st);
 
     if (bench) {
         const FormatCase kBench[] = {

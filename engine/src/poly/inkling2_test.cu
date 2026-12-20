@@ -19,6 +19,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+// The upstream hip_compat/cuda_runtime.h maps only the ThreadLocal capture mode (#679).
+#if defined(__HIPCC__) && !defined(cudaStreamCaptureModeRelaxed)
+#define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -1145,15 +1150,12 @@ void case_situ() {
     }
 }
 
-// The router on the card (route_rows(), Inkling2::route_card()'s call) against Inkling2::route()'s arithmetic on the
-// host: sigmoid gates, the 8 largest of gate + bias, weights the bare gates over their sum, times 8.  The host's
-// route() is what a prompt and a call outside a whole-pass recording use, the card's what a recorded token uses.
-void case_router() {
-    const int rows = 2048;
-    const auto lg = randv((size_t) rows * kExperts, 2.0f), bias = randv(kExperts, 0.05f);
+// Gate 1 keeps its FP64 reference check. Gate 5 must also match every host pick and weight exactly.
+void check_router(int gate, const std::vector<float>& lg, const std::vector<float>& bias) {
+    const int rows = (int) (lg.size() / kExperts);
     Dev<float> dlg(lg), dbias(bias), dw((size_t) rows * kUsed);
     Dev<int32_t> dids((size_t) rows * kUsed);
-    route_rows(dlg, kExperts, kUsed, rows, 1, 1.f, dbias, nullptr, true, 8.0f, dids, dw, stream());
+    route_rows(dlg, kExperts, kUsed, rows, gate, 1.f, dbias, nullptr, true, 8.0f, dids, dw, stream());
     const auto ids = dids.get();
     const auto w = dw.get();
     int id_diff = 0, near_ties = 0, bits_diff = 0;
@@ -1164,7 +1166,7 @@ void case_router() {
         const float* l = &lg[(size_t) t * kExperts];
         std::vector<float> probs(kExperts), pick(kExperts);   // Inkling2::route(), word for word
         for (int e = 0; e < kExperts; ++e) {
-            probs[e] = 1.f / (1.f + std::exp(-l[e]));
+            probs[e] = 1.f / (1.f + (float) std::exp(-(double) l[e]));
             pick[e] = probs[e] + bias[e];
         }
         std::vector<float> by = pick;
@@ -1181,7 +1183,7 @@ void case_router() {
             sum += hw[k];
         }
         const float denom = sum + 1e-20f;
-        double dsum = 0;
+        double dsum = 1e-20;
         for (int k = 0; k < kUsed; ++k) dsum += 1.0 / (1.0 + std::exp(-(double) l[hid[k]]));
         for (int k = 0; k < kUsed; ++k) {
             hw[k] = hw[k] / denom * 8.0f;
@@ -1199,14 +1201,23 @@ void case_router() {
         }
     }
     ++checks;
-    const bool ok = id_diff == 0 && worst <= 4e-6;
+    const bool ok = id_diff == 0 && worst <= 4e-6 && (gate != 5 || (near_ties == 0 && bits_diff == 0));
     if (!ok) ++failures;
-    std::printf("%-66s %d rows: %d picks differ (%d near ties), weight max err %.2e  %s\n",
-                "route_rows (sigmoid + bias, top 8, norm, x8) against the reference", rows, id_diff, near_ties, worst,
+    std::printf("route_rows gate %d (sigmoid + bias, top 8, norm, x8) %d rows: "
+                "%d picks differ (%d near ties), weight max err %.2e  %s\n", gate, rows, id_diff, near_ties, worst,
                 ok ? "ok" : "FAIL");
-    // not a failure: the card's weights and the host's route() need not be the same floats
     std::printf("%-66s %d of %d weights differ in their bits\n", "  route_rows against Inkling2::route() on the host",
                 bits_diff, rows * kUsed);
+}
+
+void case_router() {
+    auto lg = randv(2048 * kExperts, 2.0f);
+    const auto bias = randv(kExperts, 0.05f);
+    check_router(1, lg, bias);
+    // Exercise both a sum below the ggml floor and one comparable to the Inkling epsilon.
+    std::fill_n(lg.begin(), kExperts, -20.f);
+    std::fill_n(lg.begin() + kExperts, kExperts, -48.f);
+    check_router(5, lg, bias);
 }
 
 void case_small() {

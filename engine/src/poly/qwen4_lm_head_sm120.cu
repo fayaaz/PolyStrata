@@ -714,20 +714,24 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 
 // ---- Exact dot helpers for Seed & Stage 2 (bit-exact with native_mmvq.cu) ----
 
+__device__ __forceinline__ uint32_t lm_load_u32_b2(const uint8_t* p) {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t) __ldg(h) | ((uint32_t) __ldg(h + 1) << 16);
+}
+
 __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__ raw_w, int row,
                                                      const Q81Block* __restrict__ xt, int nb32, int lane) {
     const uint8_t* rsrc = raw_w + (size_t) row * (size_t) nb32 * 34u;
     float sum = 0.0f;
     for (int b = lane; b < nb32; b += 32) {
         const uint8_t* blk = rsrc + (size_t) b * 34u;
-        const float dw = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+        const float dw = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk))));
         const float dx = __low2float(xt[b].ds);
         const int* x4 = reinterpret_cast<const int*>(xt[b].qs);
         int dot = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint8_t* p = blk + 2 + j * 4;
-            const int wv = (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
+            const int wv = (int) lm_load_u32_b2(blk + 2 + j * 4);
             dot = STRATA_DP4A(wv, x4[j], dot);
         }
         sum = fmaf(dw * dx, (float) dot, sum);
@@ -752,21 +756,17 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
         const int bq8_offset = 4 * half32 + (rem16 >> 3);
         const int scale_offset = 8 * half32 + (rem16 >> 2);
         const int vh_shift = 2 * (rem16 >> 3);
-        const uint8_t* ql_p = blk + iqs * 4;
-        const uint8_t* qh_p = blk + 128 + (8 * half32 + (rem16 & 7)) * 4;
-        const uint32_t vl = (uint32_t) ql_p[0] | ((uint32_t) ql_p[1] << 8) |
-                            ((uint32_t) ql_p[2] << 16) | ((uint32_t) ql_p[3] << 24);
-        const uint32_t vh_raw = (uint32_t) qh_p[0] | ((uint32_t) qh_p[1] << 8) |
-                                ((uint32_t) qh_p[2] << 16) | ((uint32_t) qh_p[3] << 24);
+        const uint32_t vl = lm_load_u32_b2(blk + iqs * 4);
+        const uint32_t vh_raw = lm_load_u32_b2(blk + 128 + (8 * half32 + (rem16 & 7)) * 4);
         const uint32_t vh = vh_raw >> vh_shift;
         const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192) + scale_offset;
-        const float d_all = __half2float(__ushort_as_half((uint16_t) blk[208] | ((uint16_t) blk[209] << 8)));
+        const float d_all = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk + 208))));
         const int u_idx = iqs & 7;
         const Q81Block* xb = xt + sb * 8;
         float sumf = 0.0f;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int sc = (int) scales[4 * i];
+            const int sc = (int) __ldg(scales + 4 * i);
             const uint32_t vil = (vl >> (4 * i)) & 0x0F0F0F0Fu;
             const uint32_t vih = ((vh >> (4 * i)) << 4) & 0x30303030u;
             const uint32_t u4 = vil | vih;
@@ -796,25 +796,23 @@ __device__ __forceinline__ float exact_dot_q45_k_warp(const uint8_t* __restrict_
         const int pair = sub >> 1;
         const int sh = 4 * (sub & 1);
         const uint8_t* blk = rsrc + (size_t) sb * kBlkBytes;
-        const float d_all = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
-        const float m_all = __half2float(__ushort_as_half((uint16_t) blk[2] | ((uint16_t) blk[3] << 8)));
+        const float d_all = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk))));
+        const float m_all = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk + 2))));
         uint8_t sc_u, mn_u;
         get_scale_min_k4_u8(sub, blk + 4, sc_u, mn_u);
         const float d_sub = d_all * (float) sc_u;
         const float m_sub = m_all * (float) mn_u;
         const float dx = __low2float(xt[b].ds);
         const int* x4 = reinterpret_cast<const int*>(xt[b].qs);
-        const uint8_t* qs = blk + (IS_Q5K ? 48 : 16) + 32 * pair;
-        const uint8_t* qh = blk + 16;
+        const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(blk + (IS_Q5K ? 48 : 16) + 32 * pair);
+        const uint32_t* qh32 = reinterpret_cast<const uint32_t*>(blk + 16);
         int dot1 = 0, sumq = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint8_t* qp = qs + j * 4;
-            uint32_t ql = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16) | ((uint32_t) qp[3] << 24);
+            const uint32_t ql = __ldg(qs32 + j);
             uint32_t wv = (ql >> sh) & 0x0F0F0F0Fu;
             if constexpr (IS_Q5K) {
-                const uint8_t* hp = qh + j * 4;
-                uint32_t h4 = (uint32_t) hp[0] | ((uint32_t) hp[1] << 8) | ((uint32_t) hp[2] << 16) | ((uint32_t) hp[3] << 24);
+                const uint32_t h4 = __ldg(qh32 + j);
                 wv |= ((h4 >> sub) & 0x01010101u) << 4;
             }
             dot1 = STRATA_DP4A((int) wv, x4[j], dot1);
@@ -859,32 +857,56 @@ __global__ void __launch_bounds__(32) vhead_eval_seed_kernel(
 template <int TYPE>
 __global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
     const uint8_t* __restrict__ raw_w, const Q81Block* __restrict__ xq, int n_in, int n_out, int n_tiles,
-    const int32_t* __restrict__ d_max_lo, const float* __restrict__ d_tile_hi,
+    int32_t* __restrict__ d_max_lo, const float* __restrict__ d_tile_hi,
     unsigned long long* __restrict__ d_best) {
+    constexpr int kSmemBlocks = 256;
+    __shared__ Q81Block s_xt[kSmemBlocks];
     const int t = (int) blockIdx.y;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int global_warp = (int) blockIdx.x * 4 + warp;
-    const int total_warps = (int) gridDim.x * 4;
-
-    const float final_lo = ordered_to_float(d_max_lo[t]);
-    const float* th = d_tile_hi + (size_t) t * (size_t) n_tiles;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int nb32 = n_in >> 5;
-    const Q81Block* xt = xq + (size_t) t * (size_t) nb32;
+    const Q81Block* g_xt = xq + (size_t) t * (size_t) nb32;
+    const Q81Block* xt = g_xt;
+    if (nb32 <= kSmemBlocks) {
+        const uint32_t* src32 = reinterpret_cast<const uint32_t*>(g_xt);
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(s_xt);
+        const int n_words = nb32 * (int) (sizeof(Q81Block) / 4u);
+        for (int i = tid; i < n_words; i += 128) dst32[i] = src32[i];
+        __syncthreads();
+        xt = s_xt;
+    }
+
+    float cur_lo = 0.0f;
+    if (lane == 0) cur_lo = ordered_to_float(*reinterpret_cast<const volatile int32_t*>(d_max_lo + t));
+    cur_lo = __shfl_sync(0xffffffffu, cur_lo, 0);
+    const float* th = d_tile_hi + (size_t) t * (size_t) n_tiles;
 
     unsigned long long best = 0ull;
 
-    for (int tile = global_warp; tile < n_tiles; tile += total_warps) {
-        if (th[tile] < final_lo) continue;
+    // All 4 warps cooperate on each surviving 16-row tile (4 rows/warp instead of 16 rows/warp),
+    // dynamically tightening d_max_lo[t] with verified exact logits for lossless mid-scan pruning.
+    // Broadcast cur_lo across all 32 lanes of the warp so branch decisions are strictly warp-uniform.
+    for (int tile = (int) blockIdx.x; tile < n_tiles; tile += (int) gridDim.x) {
+        const float hi_t = th[tile];
+        if (hi_t < cur_lo) continue;
+        if (lane == 0) cur_lo = ordered_to_float(*reinterpret_cast<const volatile int32_t*>(d_max_lo + t));
+        cur_lo = __shfl_sync(0xffffffffu, cur_lo, 0);
+        if (hi_t < cur_lo) continue;
         const int r0 = tile << 4;
         const int r_end = min(r0 + 16, n_out);
-        for (int row = r0; row < r_end; ++row) {
+        for (int row = r0 + warp; row < r_end; row += 4) {
             const float val = exact_dot_dispatch<TYPE>(raw_w, row, xt, n_in, lane);
             if (lane == 0 && isfinite(val)) {
                 const unsigned long long cand = pack_val_row(val, row);
                 if (cand > best) best = cand;
+                if (val > cur_lo) {
+                    atomic_max_float(d_max_lo + t, val);
+                    cur_lo = val;
+                }
             }
         }
+        cur_lo = __shfl_sync(0xffffffffu, cur_lo, 0);
     }
     if (lane == 0 && best != 0ull) {
         atomicMax(d_best + t, best);
@@ -950,7 +972,7 @@ bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s)
                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
     }
 
-    const dim3 grid_s2(32u, (unsigned) T);
+    const dim3 grid_s2(64u, (unsigned) T);
     if (h->type == kTypeQ6_K) {
         vhead_eval_seed_kernel<kTypeQ6_K><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);

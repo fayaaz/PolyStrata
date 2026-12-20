@@ -118,7 +118,20 @@ inline bool load_draft_vocab_file(const std::string& path, int64_t n_vocab, std:
     return true;
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
+
+// the zero-copy indexed head (qwen4.cu) is CUDA's: HIP and SYCL gather the curated rows instead
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+inline bool q4_draft_head_indexed_supported(uint32_t type) {
+    return type == 0 || type == 1 || type == 30 || type == 8 || type == 12 || type == 13 || type == 14;
+}
+
+// xq is the Q8_1 activation from the MTP mixer. Float formats use x directly.
+void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                const void* xq, float* y, int width, int count, int cols, void* stream);
+void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                 float* y, int width, int count, int cols, void* stream);
+#endif
 
 /// Bytes required for planar Q4_0 draft head of `n_rows` rows of `n_in` elements (`n_in % 32 == 0`).
 size_t q4_draft_head_bytes(int n_in, int64_t n_rows);
@@ -151,6 +164,15 @@ void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t
 /// and probability into `*out` (which may be mapped host memory).
 void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
 
-#endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
+#endif  // !STRATA_GPU_METAL
+
+#if defined(STRATA_GPU_METAL)
+/// Metal curated MTP draft head, zero-copy: y[t][o] = weights[row_ids[o]] . x[t] for `rows` (1..8) q8_1 input rows,
+/// reading the target head in place (a native_mmvq GGUF type).
+void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int rows, void* stream);
+/// out[r].token = vocab_dev[out[r].token] for `rows` results of likeliest() / likeliest_rows() over remapped rows.
+void likeliest_remap_ids(Likeliest* out, int rows, const int32_t* vocab_dev, int n, void* stream);
+#endif
 
 }  // namespace strata::poly

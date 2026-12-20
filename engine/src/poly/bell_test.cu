@@ -640,6 +640,49 @@ int main() {
 #endif
     }
 
+    // 6. --tail-renorm parity on bell_ring(): scales surviving VRAM hits in w[] and CPU jobs in bell->w[],
+    //    leaves w[] untouched when tail_renorm=false, and handles all-skipped / zero-sum / Gemma 4 escale safely.
+    {
+        std::vector<void*> slots(kExperts, nullptr);
+        slots[0] = (void*) (uintptr_t) 0x1000;
+        slots[2] = (void*) (uintptr_t) 0x1002;
+        std::vector<int32_t> ids = {0, 1, 2, 3, 4, 5, 6, 7};   // hits: 0(k=0), 2(k=2); misses kept (<4): 1,3; skipped (>=4): 4,5,6,7
+        std::vector<float> esc(kExperts, 1.f);
+        esc[0] = 2.0f; esc[2] = -1.5f; esc[1] = 0.5f; esc[3] = -0.25f; esc[4] = 50.0f;
+        std::vector<float> probs = {0.30f, 0.25f, 0.20f, 0.15f, 0.04f, 0.03f, 0.02f, 0.01f};
+        std::vector<float> w0(kUsed);
+        for (int k = 0; k < kUsed; ++k) w0[k] = probs[k] * esc[ids[k]];
+        float* d_esc = nullptr;
+        ck(cudaMalloc(&d_esc, esc.size() * sizeof(float)));
+        ck(cudaMemcpy(d_esc, esc.data(), esc.size() * sizeof(float), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.slots, slots.data(), slots.size() * sizeof(void*), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.w, w0.data(), w0.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // 6a. tail_renorm=false leaves w[] bit-identical
+        fresh();
+        bell_ring(g.slots, g.ids, g.w, kExperts, kUsed, /*skip_from=*/4, 0, g.x, g.hx, kEmbd, g.bell, g.seq, g.st, 1,
+                  false, d_esc);
+        ck(cudaStreamSynchronize(g.st));
+        const auto w_off = down(g.w, kUsed);
+        expect(std::memcmp(w_off.data(), w0.data(), w0.size() * sizeof(float)) == 0 && g.bell->n == 2 &&
+                   g.bell->w[0] == w0[1] && g.bell->w[1] == w0[3],
+               "tail_renorm=false: w[] and bell->w bit-identical");
+
+        // 6b. tail_renorm=true scales hits (0,2) and kept misses (1,3) by 1.0 / 0.90
+        fresh();
+        bell_ring(g.slots, g.ids, g.w, kExperts, kUsed, /*skip_from=*/4, 0, g.x, g.hx, kEmbd, g.bell, g.seq, g.st, 1,
+                  true, d_esc);
+        ck(cudaStreamSynchronize(g.st));
+        const auto w_on = down(g.w, kUsed);
+        const float sc = 1.0f / 0.90f;
+        const bool hits_ok = std::fabs(w_on[0] - w0[0] * sc) < 1e-5f && std::fabs(w_on[2] - w0[2] * sc) < 1e-5f;
+        const bool jobs_scaled = g.bell->n == 2 && std::fabs(g.bell->w[0] - w0[1] * sc) < 1e-5f &&
+                                 std::fabs(g.bell->w[1] - w0[3] * sc) < 1e-5f;
+        expect(hits_ok && jobs_scaled, "tail_renorm=true: GPU hits and CPU jobs scaled identically with escale");
+        cudaFree(d_esc);
+    }
+
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess && e != cudaErrorNotReady) {
         std::printf("CUDA: %s\n", cudaGetErrorString(e));
         ++failed;

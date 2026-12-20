@@ -38,8 +38,8 @@ using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
 
 constexpr int kLdsRb = 64;  // rows per CTA in poly_down_lds_kernel
-constexpr int kLdsNt = 4;   // entries staged in LDS per chunk
-constexpr int kMaxGroupSlots = 64;
+constexpr int kLdsNt = 4;   // entries staged in LDS per chunk (keeps register count low for full SM occupancy)
+constexpr int kMaxGroupSlots = 255;
 
 constexpr int VDR_Q4_K = 2;
 constexpr int VDR_Q5_K = 2;
@@ -64,7 +64,7 @@ struct PolyMoeGroups {
     uint8_t ent_slot[kMaxGroupSlots];
     uint8_t ent_tok[kMaxGroupSlots];
 };
-static_assert(sizeof(PolyMoeGroups) <= 1024, "PolyMoeGroups must fit kMmvqIdsGroupBytes (1024 B)");
+static_assert(sizeof(PolyMoeGroups) <= 4096, "PolyMoeGroups must fit kMmvqIdsGroupBytes (4096 B)");
 
 // ---- Low-level device helpers (CUDA + wave32 HIP) ----
 
@@ -707,19 +707,20 @@ __device__ __forceinline__ void stage_grid(uint32_t* sgrid, int tid) {
     }
 }
 
-// ---- Kernel 0: 64-thread GPU expert deduplication into contiguous group slices (n_tok > 1 && rr <= 64) ----
+// ---- Kernel 0: GPU expert deduplication into contiguous group slices (rr <= 128) ----
 
-__global__ void __launch_bounds__(64)
+template <int NTH>
+__global__ void __launch_bounds__(NTH)
 poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups* out_) {
     pdl_trigger();
     pdl_wait();
     const int32_t* STRATA_PDL_RESTRICT ids = ids_;
     PolyMoeGroups* __restrict__ out = out_;
-    __shared__ int32_t se[kMaxGroupSlots];
-    __shared__ uint32_t s_mask[2];
-    __shared__ uint8_t s_grp[kMaxGroupSlots];
-    __shared__ uint8_t s_cnt[kMaxGroupSlots];
-    __shared__ uint8_t s_base[kMaxGroupSlots];
+    __shared__ int32_t se[NTH];
+    __shared__ uint32_t s_mask[NTH / 32];
+    __shared__ uint8_t s_grp[NTH];
+    __shared__ uint8_t s_cnt[NTH];
+    __shared__ uint8_t s_base[NTH];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -745,12 +746,22 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     if (lane == 0) s_mask[warp] = wm;
     __syncthreads();
 
-    const uint64_t mask = static_cast<uint64_t>(s_mask[0]) | (static_cast<uint64_t>(s_mask[1]) << 32);
-    const int ng = __popcll(mask);
+    constexpr int n_warps = NTH / 32;
+    int ng = 0;
+#pragma unroll
+    for (int w = 0; w < n_warps; ++w) ng += __popc(s_mask[w]);
     if (tid == 0) out->n_groups = ng;
     if (is_lead) {
-        const uint64_t below = tid == 0 ? 0ULL : ((1ULL << tid) - 1ULL);
-        const int g = __popcll(mask & below);
+        int g = 0;
+#pragma unroll
+        for (int w = 0; w < n_warps; ++w) {
+            if (w < warp) {
+                g += __popc(s_mask[w]);
+            } else if (w == warp) {
+                const uint32_t below = lane == 0 ? 0u : ((1u << lane) - 1u);
+                g += __popc(s_mask[w] & below);
+            }
+        }
         s_grp[tid] = static_cast<uint8_t>(g);
         int cnt = 1;
         for (int k = tid + 1; k < count; ++k) {
@@ -773,7 +784,7 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     __syncthreads();
 
     if (tid < count) {
-        const int g = s_grp[lead];
+        const int g = static_cast<int>(s_grp[lead]);
         const int pos = static_cast<int>(s_base[g]) + prev;
         out->ent_slot[pos] = static_cast<uint8_t>(tid);
         out->ent_tok[pos] = static_cast<uint8_t>(tid / n_used);
@@ -1202,7 +1213,13 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const PolyMoeGroups* grp = nullptr;
     if (use_grp) {
         PolyMoeGroups* gbuf = static_cast<PolyMoeGroups*>(a.grp_buf);
-        launch_pdl(poly_moe_group_kernel, dim3(1), dim3(64), 0, s, a.ids, rr, a.n_used, gbuf);
+        if (rr <= 64) {
+            launch_pdl(poly_moe_group_kernel<64>, dim3(1), dim3(64), 0, s, a.ids, rr, a.n_used, gbuf);
+        } else if (rr <= 128) {
+            launch_pdl(poly_moe_group_kernel<128>, dim3(1), dim3(128), 0, s, a.ids, rr, a.n_used, gbuf);
+        } else {
+            launch_pdl(poly_moe_group_kernel<256>, dim3(1), dim3(256), 0, s, a.ids, rr, a.n_used, gbuf);
+        }
         check_launch("poly_moe_group_kernel");
         grp = gbuf;
     }

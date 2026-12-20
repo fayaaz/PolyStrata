@@ -27,6 +27,7 @@ protected:
     void assign_scratch() override;
     int widest() const override;
     int streams() const override { return 1; }
+    bool supports_moe_agg() const override { return true; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void output_rows(int first, int rows, float* h) override;

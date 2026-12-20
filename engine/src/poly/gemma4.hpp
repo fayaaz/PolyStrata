@@ -40,6 +40,8 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    const float* expert_route_scale(int il) const override;
+    const float* expert_route_scale_dev(int il) const override;
     void moe_shared(const Layer& L, int il, int n) override;
     void router_scores(const Layer& L, int n) override;
     bool plain_router() const override { return false; }
@@ -48,6 +50,7 @@ protected:
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
+    void save_extra_only(uint8_t* dst) override;
     void load_drafter() override;
     void draft_step(int32_t token, int i) override;
     int head_key(int il, int n) const override;
@@ -55,6 +58,7 @@ protected:
 
 private:
     void mlp(const Layer& L, int il, int n, float* out);
+    void save_ring(int il, int64_t pos, uint8_t* rings);
 
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {

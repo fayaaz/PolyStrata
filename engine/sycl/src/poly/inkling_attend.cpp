@@ -815,9 +815,7 @@ template <int PER> void flash_launch(const InkAttn& a, void* stream) {
         sycl::local_accessor<sycl::half, 1> vs(sycl::range<1>(kFlashKeys * D), h);
         sycl::local_accessor<float, 1> qs(sycl::range<1>(kFlashRows * PER * D), h);
         sycl::local_accessor<float, 1> rs(sycl::range<1>(kFlashRows * PER * kFlashRel), h);
-        h.parallel_for(grid(a.n_kv, blocks, 1, kFlashSg * 16),
-                       sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
-                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+        h.parallel_for(grid(a.n_kv, blocks, 1, kFlashSg * 16), grf256_sg16<sycl::nd_item<3>>([=](sycl::nd_item<3> it) {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(2), blk = (int) it.get_group(1), tid = (int) it.get_local_id(2);
             const int sgi = tid >> 4, lane = tid & 15;
@@ -966,7 +964,7 @@ template <int PER> void flash_launch(const InkAttn& a, void* stream) {
                     }
                 }
             }
-        });
+        }));
     });
 }
 
