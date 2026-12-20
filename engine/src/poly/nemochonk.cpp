@@ -34,6 +34,11 @@
 #endif
 #include "nemochonk.hpp"
 
+#include "dflash2_poly.hpp"
+#if !defined(STRATA_GPU_METAL)
+#include "draft_head_screen.hpp"
+#endif
+#include "qwen4_kernels.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -390,19 +395,37 @@ NemoChonk::~NemoChonk() {
 }
 
 void NemoChonk::print_cache_stats() const {
-    if (xcap_bytes_ == 0 && xhit_ == 0 && xmiss_ == 0) return;
-    if (xarena_bytes_ == 0) {
-        std::fprintf(stderr, "nemochonk: expert cache (lot 5c): configured (cap %zu MiB) but never allocated\n",
-                     xcap_bytes_ >> 20);
+    if (xcap_bytes_ == 0 && xhit_ == 0 && xmiss_ == 0 && xdcap_bytes_ == 0 && xdhit_ == 0 && xdmiss_ == 0)
         return;
+    if (xarena_bytes_ == 0) {
+        if (xcap_bytes_ > 0)
+            std::fprintf(stderr, "nemochonk: expert cache (lot 5c): configured (cap %zu MiB) but never allocated\n",
+                         xcap_bytes_ >> 20);
+    } else {
+        std::fprintf(stderr,
+                     "nemochonk: expert cache (lot 5c): %zu chunks of %zu bytes (%zu MiB arena), "
+                     "hits %llu, misses %llu, evictions %llu, loaded %llu MiB, hit rate %.1f%%\n",
+                     xchunks_, xchunk_bytes_, xarena_bytes_ >> 20, (unsigned long long) xhit_,
+                     (unsigned long long) xmiss_, (unsigned long long) xevict_,
+                     (unsigned long long) (xbytes_ >> 20),
+                     (xhit_ + xmiss_) ? 100.0 * (double) xhit_ / (double) (xhit_ + xmiss_) : 0.0);
     }
-    std::fprintf(stderr,
-                 "nemochonk: expert cache (lot 5c): %zu chunks of %zu bytes (%zu MiB arena), "
-                 "hits %llu, misses %llu, evictions %llu, loaded %llu MiB, hit rate %.1f%%\n",
-                 xchunks_, xchunk_bytes_, xarena_bytes_ >> 20, (unsigned long long) xhit_,
-                 (unsigned long long) xmiss_, (unsigned long long) xevict_,
-                 (unsigned long long) (xbytes_ >> 20),
-                 (xhit_ + xmiss_) ? 100.0 * (double) xhit_ / (double) (xhit_ + xmiss_) : 0.0);
+    // Lot 10 (NC_DRAFT_VRAM_MIB): the draft block's dedicated mini-cache
+    if (xdcap_bytes_ > 0 || xdchunks_ > 0) {
+        if (xdchunks_ == 0) {
+            std::fprintf(stderr,
+                         "nemochonk: draft expert cache: configured (cap %zu MiB) but never allocated\n",
+                         xdcap_bytes_ >> 20);
+        } else {
+            std::fprintf(stderr,
+                         "nemochonk: draft expert cache: %d chunks (%zu MiB), hits %llu, misses %llu, "
+                         "evictions %llu, loaded %zu MiB, hit rate %.1f%%\n",
+                         xdchunks_, ((size_t) xdchunks_ * xdchunk_bytes_) >> 20, (unsigned long long) xdhit_,
+                         (unsigned long long) xdmiss_, (unsigned long long) xdevict_,
+                         (size_t) (xdbytes_ >> 20),
+                         (xdhit_ + xdmiss_) ? 100.0 * (double) xdhit_ / (double) (xdhit_ + xdmiss_) : 0.0);
+        }
+    }
     if (xhost_chunks_)
         std::fprintf(stderr,
                      "nemochonk: expert host tier (lot 9): %zu chunks (%zu in use), %llu VRAM misses served from it, "
@@ -631,9 +654,16 @@ size_t NemoChonk::recurrent_floats() const {
 // position, growing with the sequence).  The MTP draft block is skipped (its caches are lot 7).  The
 // indexer's selection scratch is allocated here too.
 void NemoChonk::alloc_caches() {
+    const char* kv_q4_env = std::getenv("NC_KV_Q4");
     const char* kv_q8_env = std::getenv("NC_KV_Q8");
-    const bool want_q8 = (opt_.kv_format == KvFmt::kQ8_0) || (kv_q8_env && *kv_q8_env == '1');
+    const bool want_q4 = (opt_.kv_format == KvFmt::kQ4_0) || (kv_q4_env && *kv_q4_env == '1');
+    const bool want_q8 = !want_q4 && ((opt_.kv_format == KvFmt::kQ8_0) || (kv_q8_env && *kv_q8_env == '1'));
+    kv_q4_ = want_q4 && (geo_.head_dim % 32 == 0) && (geo_.idx_dim % 32 == 0);
     kv_q8_ = want_q8 && (geo_.head_dim % 32 == 0) && (geo_.idx_dim % 32 == 0);
+    if (want_q4 && !kv_q4_) {
+        std::fprintf(stderr, "nemochonk: Q4_0 KV requested but head_dim=%d or idx_dim=%d is not a multiple of 32; falling back to FP32\n",
+                     geo_.head_dim, geo_.idx_dim);
+    }
     if (want_q8 && !kv_q8_) {
         std::fprintf(stderr, "nemochonk: Q8_0 KV requested but head_dim=%d or idx_dim=%d is not a multiple of 32; falling back to FP32\n",
                      geo_.head_dim, geo_.idx_dim);
@@ -647,7 +677,12 @@ void NemoChonk::alloc_caches() {
         // recurrent_floats() count stops at n_layer), so the else branch is never taken for it.
         if (geo_.is_attn(il)) {
             ++n_attn_alloc;
-            if (kv_q8_) {
+            if (kv_q4_) {
+                B.mqa_k_q4 = (block_q4_0*) kv_alloc((size_t) (geo_.head_dim / 32) * sizeof(block_q4_0), 1);
+                B.mqa_v_q4 = (block_q4_0*) kv_alloc((size_t) (geo_.head_dim / 32) * sizeof(block_q4_0), 1);
+                B.idx_k_q8 = (int8_t*) kv_alloc((size_t) geo_.idx_dim, 1);
+                B.idx_k_s  = (uint16_t*) kv_alloc((size_t) (geo_.idx_dim / 32) * sizeof(uint16_t), 1);
+            } else if (kv_q8_) {
                 B.mqa_k_q8 = (int8_t*) kv_alloc((size_t) geo_.head_dim, 1);
                 B.mqa_k_s  = (uint16_t*) kv_alloc((size_t) (geo_.head_dim / 32) * sizeof(uint16_t), 1);
                 B.mqa_v_q8 = (int8_t*) kv_alloc((size_t) geo_.head_dim, 1);
@@ -667,7 +702,15 @@ void NemoChonk::alloc_caches() {
             st += (size_t) geo_.n_group * geo_.state * geo_.state;
         }
     }
-    if (kv_q8_ && n_attn_alloc > 0) {
+    if (kv_q4_ && n_attn_alloc > 0) {
+        const size_t q4_per_tok = (size_t) n_attn_alloc * ((size_t) (2 * (geo_.head_dim / 32)) * sizeof(block_q4_0) +
+                                                           (size_t) (geo_.idx_dim / 32) * 34);
+        const size_t f32_per_tok = (size_t) n_attn_alloc * (size_t) (2 * geo_.head_dim + geo_.idx_dim) * sizeof(float);
+        std::fprintf(stderr, "nemochonk: MQA K/V cache in Q4_0 + indexer K in Q8_0 (%d attn blocks: %.2f KiB/tok vs %.2f KiB/tok FP32, ~%.0f MiB saved @ %lld ctx)\n",
+                     n_attn_alloc, q4_per_tok / 1024.0, f32_per_tok / 1024.0,
+                     (double) (f32_per_tok - q4_per_tok) * (double) opt_.max_context / (1024.0 * 1024.0),
+                     (long long) opt_.max_context);
+    } else if (kv_q8_ && n_attn_alloc > 0) {
         const size_t q8_per_tok = (size_t) n_attn_alloc * ((size_t) (2 * geo_.head_dim + geo_.idx_dim) * 34 / 32);
         const size_t f32_per_tok = (size_t) n_attn_alloc * (size_t) (2 * geo_.head_dim + geo_.idx_dim) * sizeof(float);
         std::fprintf(stderr, "nemochonk: KV + indexer cache in Q8_0 (%d attn blocks: %.2f KiB/tok vs %.2f KiB/tok FP32, ~%.0f MiB saved @ %lld ctx)\n",
@@ -751,6 +794,33 @@ void NemoChonk::alloc_caches() {
             std::fprintf(stderr,
                          "nemochonk: a MoE block's expert type has no native_mmvq_ids kernel: "
                          "cache disabled, CPU experts (lot 5b)\n");
+        // Lot 10 (NC_DRAFT_VRAM_MIB): a small VRAM arena dedicated to the draft block's MXFP4 experts,
+        // independent of the trunk's cache.  Off by default (0/unset) and off when NC_DRAFT_CACHE=1 puts
+        // the draft block in the trunk's arena instead.  The draft block is NEVER added to xmoe_blocks_
+        // or xchunk_bytes_ here (the loop above stops at geo_.n_layer when xdraft_cached_ is false).
+        const char* dv = std::getenv("NC_DRAFT_VRAM_MIB");
+        xdcap_bytes_ = (!xdraft_cached_ && dv && *dv) ? (size_t) std::atoll(dv) << 20 : 0;
+        if (xdcap_bytes_ > 0) {
+            if (block_layer_ && (int) blocks_.size() > geo_.n_layer && geo_.has_moe(geo_.n_layer)) {
+                const Block& DB = blocks_[(size_t) geo_.n_layer];
+                xdchunk_bytes_ = DB.up_stride + DB.down_stride;
+                // the grouped scratch (ff_gup_/q8_act_) is sized on n_ff_exp_, the widest expert width
+                xdgpu_ok_ = xdchunk_bytes_ > 0 && geo_.ff_exp[(size_t) geo_.n_layer] <= n_ff_exp_ &&
+                    kernels::native_mmvq_ids_supported((int) DB.up_type) &&
+                    kernels::native_mmvq_ids_supported((int) DB.down_type);
+                if (!xdgpu_ok_) {
+                    std::fprintf(stderr,
+                                 "nemochonk: the draft block's experts do not fit the GPU path (no "
+                                 "native_mmvq_ids kernel or a width beyond the scratch): NC_DRAFT_VRAM_MIB "
+                                 "ignored, CPU draft experts (lot 5b)\n");
+                    xdcap_bytes_ = 0;
+                }
+            } else {
+                std::fprintf(stderr,
+                             "nemochonk: NC_DRAFT_VRAM_MIB set but there is no draft MoE block: ignored\n");
+                xdcap_bytes_ = 0;
+            }
+        }
     }
 }
 
@@ -939,7 +1009,10 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
     lin(B.attn_v, xn_, mq_v_, n, xq_);
 
     // 2. Store K/V into the caches at [pos, pos + n).
-    if (kv_q8_) {
+    if (kv_q4_) {
+        store_q4(mq_k_, B.mqa_k_q4, hd, pos, n, st_);
+        store_q4(mq_v_, B.mqa_v_q4, hd, pos, n, st_);
+    } else if (kv_q8_) {
         store_q8(mq_k_, B.mqa_k_q8, B.mqa_k_s, hd, pos, n, st_);
         store_q8(mq_v_, B.mqa_v_q8, B.mqa_v_s, hd, pos, n, st_);
     } else {
@@ -952,7 +1025,7 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
     // 3. The indexer's key: project, LayerNorm (LLM_NORM: mean and variance, eps = norm_eps), store.
     lin(B.idx_attn_k, xn_, iq_k_, n, xq_);
     layer_norm(iq_k_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), iq_k_, idim, n, geo_.norm_eps, st_);
-    if (kv_q8_) {
+    if (kv_q4_ || kv_q8_) {
         store_q8(iq_k_, B.idx_k_q8, B.idx_k_s, idim, pos, n, st_);
     } else {
         ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
@@ -981,7 +1054,7 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
         const float w_scale = 1.0f / std::sqrt((float) idim * (float) iheads);
         for (int c0 = 0; c0 < n; c0 += chunk) {
             const int m = std::min(chunk, n - c0);
-            if (kv_q8_) {
+            if (kv_q4_ || kv_q8_) {
                 nc_idx_score_q8(iq_q_ + (size_t) c0 * iheads * idim, iq_w_ + (size_t) c0 * iheads, B.idx_k_q8,
                                 B.idx_k_s, iq_score_, idim, iheads, n_kv, m, w_scale, st_, pos + c0);
             } else {
@@ -999,7 +1072,9 @@ void NemoChonk::run_mqa(Block& B, int il, int n) {
     // 5. The MQA attention: dense below top_k positions, sparse on the selection past it.
     const float scale = 1.0f / std::sqrt((float) hd);
     prof_mark(0);   // below top_k positions: the projections only (the mark above did not run)
-    if (kv_q8_) {
+    if (kv_q4_) {
+        nc_mqa_attend_q4(mq_q_, B.mqa_k_q4, B.mqa_v_q4, sel, n_sel, mq_out_, hd, nh, n_kv, scale, pos, n, st_, true);
+    } else if (kv_q8_) {
         nc_mqa_attend_q8(mq_q_, B.mqa_k_q8, B.mqa_k_s, B.mqa_v_q8, B.mqa_v_s, sel, n_sel, mq_out_, hd, nh, n_kv,
                          scale, pos, n, st_, true);
     } else {
@@ -1309,20 +1384,92 @@ void NemoChonk::cpu_routed_experts(Block& B, int il, int n) {
 // Allocates the expert cache's VRAM arena and the per-block device pointer tables, on the first
 // gpu_routed_experts call.  Sized from cudaMemGetInfo's free VRAM at that point — the engine's own
 // allocations (dense weights, scratch, attention caches) are done by then — capped by NC_EXPERT_VRAM_MIB
-// and leaving a 2 GiB safety margin for the attention caches' growth.  No-op when the cache is disabled
-// (cap 0), unsupported (a type without a native_mmvq_ids kernel), or already allocated.
+// and leaving a 2 GiB safety margin for the attention caches' growth.  Lot 10 (NC_DRAFT_VRAM_MIB): the
+// draft block's dedicated mini-cache is allocated here too, FIRST (the trunk's arena takes everything
+// left up to its cap), and subtracted from what the trunk's arena sizes from.  No-op when both caches are
+// disabled (caps 0), unsupported (a type without a native_mmvq_ids kernel), or already allocated.
 void NemoChonk::ensure_cache_allocated() {
-    if (xarena_ || xcap_bytes_ == 0 || !xgpu_ok_ || xchunk_bytes_ == 0) return;
+    const bool want_trunk = !xarena_ && xcap_bytes_ > 0 && xgpu_ok_ && xchunk_bytes_ > 0;
+    const bool want_draft = !xdarena_ && xdcap_bytes_ > 0 && xdgpu_ok_ && xdchunk_bytes_ > 0;
+    if (!want_trunk && !want_draft) return;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
         std::fprintf(stderr, "nemochonk: cudaMemGetInfo failed: expert cache disabled, CPU experts (lot 5b)\n");
-        xgpu_ok_ = false;
+        if (want_trunk) xgpu_ok_ = false;
+        if (want_draft) xdgpu_ok_ = false;
         return;
     }
     // leave a 2 GiB margin for the attention caches' growth and the engine's own needs
     const size_t margin = (size_t) 2 << 30;
-    const size_t usable = free_b > margin ? free_b - margin : 0;
+    size_t usable = free_b > margin ? free_b - margin : 0;
+    // Lot 10 (NC_DRAFT_VRAM_MIB): the draft block's dedicated mini-cache FIRST — the trunk's arena below
+    // takes everything left up to its cap, so after it there would be nothing for the draft.
+    if (want_draft) {
+        size_t d_bytes = std::min(xdcap_bytes_, usable);
+        d_bytes = std::min(d_bytes, (size_t) geo_.n_expert * xdchunk_bytes_);   // never over-allocate
+        const int dchunks = (int) (d_bytes / xdchunk_bytes_);
+        if (dchunks < geo_.n_used) {
+            // a draft step picks n_used experts and a victim is never an expert the call reads: fewer
+            // chunks than n_used can leave the planner no victim
+            std::fprintf(stderr,
+                         "nemochonk: draft expert cache: %zu MiB usable fits %d chunks of %zu bytes, fewer "
+                         "than the %d experts a draft step picks: NC_DRAFT_VRAM_MIB too small, CPU draft "
+                         "experts (lot 5b)\n",
+                         usable >> 20, dchunks, xdchunk_bytes_, geo_.n_used);
+            xdgpu_ok_ = false;
+            xdcap_bytes_ = 0;
+        } else {
+            const size_t arena_bytes = (size_t) dchunks * xdchunk_bytes_;
+            try {
+                xdarena_ = (uint8_t*) dmalloc(arena_bytes, "the draft expert cache");
+                usable -= arena_bytes;   // committed: the trunk's arena sizes from what remains
+                Block& DB = blocks_[(size_t) geo_.n_layer];
+                DB.h_xtable.assign((size_t) geo_.n_expert, nullptr);
+                DB.d_xtable = (void**) dmalloc((size_t) geo_.n_expert * sizeof(void*),
+                                               "the draft expert cache's device table");
+                ck(cudaMemsetAsync(DB.d_xtable, 0, (size_t) geo_.n_expert * sizeof(void*), cs(st_)),
+                   "nemochonk: clear the draft expert table");
+                xdslots_.assign((size_t) dchunks, XSlot{});
+                for (int i = 0; i < dchunks; ++i)
+                    xdslots_[(size_t) i].ptr = xdarena_ + (size_t) i * xdchunk_bytes_;
+                xdmap_.assign((size_t) geo_.n_expert, -1);
+                xdchunks_ = dchunks;
+                // two pinned staging buffers of one draft chunk each for the misses' file reads
+                // (read_expert): the trunk's xstage_ buffers are sized on its own smaller xchunk_bytes_
+                // and belong to load_experts(), so the draft gets its own.
+                for (int i = 0; i < 2; ++i) {
+                    xdstage_[i] = (uint8_t*) hmalloc(xdchunk_bytes_, "pinned memory");
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "nemochonk: draft staging event");
+                    xdstage_ev_[i] = ev;
+                }
+                std::fprintf(stderr,
+                             "nemochonk: draft expert cache (blk.%d): %d chunks of %zu bytes (%zu MiB arena, "
+                             "cap %zu MiB)\n",
+                             geo_.n_layer, xdchunks_, xdchunk_bytes_, arena_bytes >> 20, xdcap_bytes_ >> 20);
+            } catch (const FatalGpuError&) {
+                throw;
+            } catch (const std::exception& ex) {
+                // never block the trunk's arena: fall back to the CPU draft experts
+                std::fprintf(stderr,
+                             "nemochonk: draft expert cache not allocated (%s): CPU draft experts (lot 5b)\n",
+                             ex.what());
+                xdarena_ = nullptr;
+                xdchunks_ = 0;
+                xdgpu_ok_ = false;
+                xdcap_bytes_ = 0;
+                xdslots_.clear();
+                xdmap_.clear();
+                for (int i = 0; i < 2; ++i) {
+                    xdstage_[i] = nullptr;
+                    xdstage_ev_[i] = nullptr;
+                    xdstage_busy_[i] = false;
+                }
+            }
+        }
+    }
+    if (!want_trunk) return;   // draft-only configuration: the trunk's staging, read-ahead and host tier stay off
     const size_t bytes = std::min(xcap_bytes_, usable);
     xchunks_ = bytes / xchunk_bytes_;
     if (xchunks_ == 0) {
@@ -1957,6 +2104,126 @@ void NemoChonk::gpu_routed_experts(Block& B, int il, int n) {
     }
 }
 
+// Lot 10 (NC_DRAFT_VRAM_MIB): the draft block's routed experts on the GPU through its OWN VRAM mini-cache
+// (xdarena_ / xdslots_ / xdmap_), independent of the trunk's cache — gpu_routed_experts() is not reused
+// because its arena, block axis (xmoe_blocks_ / xmap_) and staging (xstage_, sized on the trunk's smaller
+// chunks) all belong to the trunk.  Called from run_draft_moe() with n == 1 (draft_step): the router's ids
+// come down to pinned host memory, the picked experts are ensured in the draft arena (the hits' ticks are
+// refreshed before any victim is picked, so a victim is never an expert this call reads), the misses are
+// read from the file into the pinned staging buffers (read_expert) and copied to the card, the block's
+// device table is uploaded once, and the pair-by-pair products run exactly as gpu_routed_experts()' n == 1
+// path.  Falls back to cpu_routed_experts() when the mini-cache is disabled or could not be allocated.
+void NemoChonk::gpu_draft_routed_experts(Block& B, int il, int n) {
+    ensure_cache_allocated();
+    if (!xdarena_ || !xdgpu_ok_) {   // the mini-cache could not be allocated: the CPU path
+        cpu_routed_experts(B, il, n);
+        return;
+    }
+    const int d = geo_.latent, f = geo_.ff_exp[(size_t) il], k = geo_.n_used, ne = geo_.n_expert;
+    const int rr = n * k;
+    // The router's selection down to pinned host memory for the cache lookup.
+    ck(cudaMemcpyAsync(h_ids_, r_ids_, (size_t) rr * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk: router ids to host");
+    ck(cudaStreamSynchronize(cs(st_)), "nemochonk: router ids to host");
+    // 1. Plan: the hits first (their ticks are refreshed before any victim is picked), then a chunk for
+    //    each miss, in the order the call first meets them.  xl_seen_ / xl_call_ are shared with
+    //    gpu_routed_experts()' planner: the calls are sequential on this thread and the marks are per call.
+    if (xl_seen_.size() != (size_t) ne) xl_seen_.assign((size_t) ne, 0);
+    ++xl_call_;
+    std::vector<int> miss, slot;
+    for (int p = 0; p < rr; ++p) {
+        const int e = h_ids_[p];
+        if (e < 0 || e >= ne) continue;
+        if (xdmap_[(size_t) e] >= 0) {
+            ++xdhit_;
+            xdslots_[(size_t) xdmap_[(size_t) e]].last = ++xdtick_;
+        } else if (xl_seen_[(size_t) e] == xl_call_) {
+            ++xdhit_;   // met earlier in this call: it loads once
+        } else {
+            xl_seen_[(size_t) e] = xl_call_;
+            miss.push_back(e);
+            ++xdmiss_;
+        }
+    }
+    const uint64_t floor_tick = xdtick_;   // a chunk touched by this call has a tick above this - never a victim
+    bool table_dirty = false;
+    size_t free_at = 0;
+    for (int e : miss) {
+        int victim = -1;
+        for (; free_at < (size_t) xdchunks_; ++free_at)
+            if (xdslots_[free_at].il < 0) { victim = (int) free_at++; break; }
+        if (victim < 0) {
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < xdchunks_; ++i)
+                if (xdslots_[(size_t) i].last < oldest) { oldest = xdslots_[(size_t) i].last; victim = i; }
+            if (victim < 0 || oldest > floor_tick) {
+                // defensive: the allocation requires xdchunks_ >= n_used, so a call (n == 1) always finds
+                // a victim; if that ever changes, run this call on the CPU rather than crash the session
+                std::fprintf(stderr,
+                             "nemochonk: draft expert cache: a call needs more experts than its %d chunks: "
+                             "this call runs on the CPU (raise NC_DRAFT_VRAM_MIB)\n",
+                             xdchunks_);
+                cpu_routed_experts(B, il, n);
+                return;
+            }
+            XSlot& out = xdslots_[(size_t) victim];
+            xdmap_[(size_t) out.e] = -1;
+            B.h_xtable[(size_t) out.e] = nullptr;   // the draft arena holds this block's experts only
+            ++xdevict_;
+            table_dirty = true;
+        }
+        XSlot& S = xdslots_[(size_t) victim];
+        S.il = il;
+        S.e = e;
+        S.last = ++xdtick_;
+        xdmap_[(size_t) e] = victim;
+        B.h_xtable[(size_t) e] = S.ptr;
+        table_dirty = true;
+        slot.push_back(victim);
+    }
+    // 2. Load the misses: read from the file into the pinned staging buffers (two, ping-pong, so the next
+    //    read runs while the last copy is in flight), then one async copy a chunk.  The trunk's xstage_
+    //    buffers are deliberately NOT used: they are sized on the trunk's xchunk_bytes_ < xdchunk_bytes_.
+#ifdef _WIN32
+    if (xfile_.empty()) xfile_.assign((size_t) 64 * std::max<size_t>(1, gg_->paths().size()), nullptr);
+#endif
+    int buf = 0;
+    for (size_t i = 0; i < miss.size(); ++i) {
+        if (xdstage_busy_[buf])
+            ck(cudaEventSynchronize((cudaEvent_t) xdstage_ev_[buf]), "nemochonk: draft staging buffer");
+        uint8_t* stage = xdstage_[buf];
+        read_expert(0, B, miss[i], stage);
+        XSlot& S = xdslots_[(size_t) slot[i]];
+        ck(cudaMemcpyAsync(S.ptr, stage, xdchunk_bytes_, cudaMemcpyHostToDevice, cs(st_)),
+           "nemochonk: load a draft expert");
+        ck(cudaEventRecord((cudaEvent_t) xdstage_ev_[buf], cs(st_)), "nemochonk: draft staging event");
+        xdstage_busy_[buf] = true;
+        buf ^= 1;
+    }
+    xdbytes_ += (uint64_t) (B.up_stride + B.down_stride) * (uint64_t) miss.size();
+    // 3. Publish the table once if any entry changed.
+    if (table_dirty)
+        ck(cudaMemcpyAsync(B.d_xtable, B.h_xtable.data(), (size_t) ne * sizeof(void*), cudaMemcpyHostToDevice,
+                           cs(st_)), "nemochonk: publish the draft expert table");
+    ck(cudaStreamSynchronize(cs(st_)), "nemochonk: draft expert cache loads");
+    // The products, exactly gpu_routed_experts()' pair-by-pair path (n == 1): the latents quantized to
+    // Q8_1, the grouped up projections (slot j = (token j/k, expert r_ids_[j]) reads the token's quantized
+    // latent, x_every = k), the squared-ReLU clamp 16 in place, the activations quantized to Q8_1, the
+    // grouped down projections (x_every = 1, the expert's down bytes at + up_stride) and moe_sum.
+    kernels::native_quantize_q8_1(ff_lat_, xq_lat_, n * d, 1, st_);
+    const kernels::MmvqIds up_ids{B.d_xtable, r_ids_, 0, xq_lat_, kernels::native_q8_1_bytes(d), k, ff_gup_,
+                                  (size_t) f, false, nullptr, false};
+    kernels::native_mmvq_ids((int) B.up_type, up_ids, rr, d, f, st_);
+    nc_relu_sq_clamp(ff_gup_, ff_gup_, rr * f, 16.0f, st_);
+    kernels::native_quantize_q8_1(ff_gup_, q8_act_, rr * f, 1, st_);
+    const kernels::MmvqIds down_ids{B.d_xtable, r_ids_, B.up_stride, q8_act_, kernels::native_q8_1_bytes(f), 1,
+                                    ff_gdown_, (size_t) d, false, nullptr, false};
+    kernels::native_mmvq_ids((int) B.down_type, down_ids, rr, f, d, st_);
+    ck(cudaMemsetAsync(ff_routed_, 0, (size_t) n * d * sizeof(float), cs(st_)),
+       "nemochonk: clear the routed output");
+    moe_sum(ff_gdown_, r_w_, ff_routed_, d, k, n, st_);
+}
+
 // The trunk's tail: write the sublayer's output back into the streams.  Never called for this architecture:
 // the trunk only calls layer_tail() for layers with L.moe set, and NemoChonk keeps L.moe false (see
 // load_layer) — the whole sublayer, FFN included, runs inside layer_head (lot 5).
@@ -2010,10 +2277,77 @@ void NemoChonk::check_draft_block() {
 }
 
 // Uploads the nextn.* tensors through the base implementation (which reads exactly these tensor names),
-// after the NemoChonk-specific shape check.
+// after the NemoChonk-specific shape check.  Then, opt-in, packs the shared output matrix into the 2-bit
+// shortlist table --draft-screen scores the draft's guesses through (pick_guess), so draft_step can skip
+// the native head product.
 void NemoChonk::load_drafter() {
     check_draft_block();
     Engine::load_drafter();
+#if !defined(STRATA_GPU_METAL)
+    // --draft-screen (STRATA_POLY_DRAFT_SCREEN=1): one packed 2-bit table of output_.p's first draft_rows()
+    // rows, reused by every draft step.  Only when drafting actually runs (--no-draft / --window 1 would
+    // waste the table), the head's type and width are supported, and it is not packed yet (load_drafter runs
+    // once per load pass; output_.p is null on the measuring pass, so this fires on the filling pass only).
+    // On insufficient VRAM or any allocation failure, log and keep the native path (mtp_screen_active_ stays
+    // false).  The dmalloc'd buffers stay registered in the engine's dev_allocs_ and are freed at
+    // destruction, so the fallback only nulls the members.
+    const bool draft_on = draft_ && opt_.draft && opt_.window != 1;
+    if (!screen_table_ && draft_on && draft_head_screen_enabled() && output_.p &&
+        draft_head_screen_supported(output_.type, n_embd_)) {
+        const int64_t n_rows = (int64_t) draft_rows();
+        const size_t tbl_bytes = draft_head_screen_bytes(n_embd_, n_rows);
+        bool fits = true;
+        sync_st("nemochonk: draft screen check");
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            if (free_b < tbl_bytes + (size_t(256) << 20)) {
+                std::fprintf(stderr,
+                             "nemochonk: --draft-screen needs %.1f MiB (+256 MiB margin), only %.1f MiB free; "
+                             "keeping the native draft head\n",
+                             (double) tbl_bytes / 1048576.0, (double) free_b / 1048576.0);
+                fits = false;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+        if (fits) {
+            try {
+                screen_table_ = dmalloc(tbl_bytes, "nemochonk: 2-bit draft screen table");
+                const size_t sc_bytes = std::max(draft_head_screen_top1_scratch_bytes(n_rows),
+                                                 draft_head_screen_topk_scratch_bytes(n_rows, 1));
+                screen_scratch_ = dmalloc(sc_bytes, "nemochonk: draft screen scratch");
+                mtp_top_val_ = (float*) dmalloc(16 * sizeof(float), "nemochonk: draft screen top_val");
+                mtp_top_tok_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "nemochonk: draft screen top_tok");
+                d_screen_id_ = (int32_t*) dmalloc(sizeof(int32_t), "nemochonk: draft screen id");
+                d_screen_logit_ = (float*) dmalloc(sizeof(float), "nemochonk: draft screen logit");
+                d_screen_prob_ = (float*) dmalloc(sizeof(float), "nemochonk: draft screen prob");
+                screen_xq_ = dmalloc(kernels::native_q8_1_bytes(n_embd_, 1), "nemochonk: draft screen x_q8_1");
+                draft_head_screen_pack(output_.p, output_.type, n_embd_, output_.n_out, nullptr, n_rows,
+                                       screen_table_, st_);
+                ck(cudaStreamSynchronize(cs(st_)), "nemochonk: draft screen pack");
+                screen_rows_ = n_rows;
+                mtp_screen_active_ = true;
+                std::fprintf(stderr, "nemochonk: --draft-screen active (%lld rows x %d, %.1f MiB)\n",
+                             (long long) screen_rows_, n_embd_,
+                             (double) draft_head_screen_bytes(n_embd_, screen_rows_) / 1048576.0);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr,
+                             "nemochonk: --draft-screen setup failed (%s); keeping the native draft head\n",
+                             e.what());
+                screen_table_ = nullptr;
+                screen_scratch_ = nullptr;
+                mtp_top_val_ = nullptr;
+                mtp_top_tok_ = nullptr;
+                d_screen_id_ = nullptr;
+                d_screen_logit_ = nullptr;
+                d_screen_prob_ = nullptr;
+                screen_xq_ = nullptr;
+                screen_rows_ = 0;
+                mtp_screen_active_ = false;
+            }
+        }
+    }
+#endif
 }
 
 // The draft block's MQA mixer at an explicit position (the draft token sits at pos_ + i, not pos_).  Same
@@ -2048,14 +2382,19 @@ void NemoChonk::run_draft_moe(Block& B, int il, int n) {
     lin(B.ffn_up_shexp, fo_, ff_up_, n);
     nc_relu_sq_clamp(ff_up_, ff_act_, (int)((int64_t) n * ffe), 16.0f, st_);
     lin(B.ffn_down_shexp, ff_act_, ff_shared_, n);
-    // The routed experts: GPU through the VRAM expert cache when configured and this block's types have a
-    // native_mmvq_ids kernel, CPU from the mapped file otherwise.  The draft block's MXFP4 experts may not
-    // have a GPU kernel even when the trunk's IQ2_S/IQ3_S do — the per-block check keeps the trunk on GPU
-    // and the draft on CPU in that case.
+    // The routed experts: GPU through the draft block's own VRAM mini-cache when NC_DRAFT_VRAM_MIB
+    // configured one (lot 10), else through the trunk's cache when NC_DRAFT_CACHE=1 shares it (gpu_ok),
+    // else CPU from the mapped file.  The draft block's MXFP4 experts may not have a GPU kernel even when
+    // the trunk's IQ2_S/IQ3_S do — the per-block checks keep the trunk on GPU and the draft on CPU in that
+    // case.  The condition reads the configuration, not xdarena_: the arena is allocated lazily on the
+    // first call, and gpu_draft_routed_experts() falls back to the CPU path itself when the allocation
+    // failed.
     const bool gpu_ok = xcap_bytes_ > 0 && xgpu_ok_ && (xdraft_cached_ || il < geo_.n_layer) &&
         kernels::native_mmvq_ids_supported((int) B.up_type) &&
         kernels::native_mmvq_ids_supported((int) B.down_type);
-    if (gpu_ok)
+    if (xdcap_bytes_ > 0 && xdgpu_ok_)
+        gpu_draft_routed_experts(B, il, n);
+    else if (gpu_ok)
         gpu_routed_experts(B, il, n);
     else
         cpu_routed_experts(B, il, n);
@@ -2075,7 +2414,10 @@ void NemoChonk::block_rows(int64_t pos, int n) {
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     lin(B.attn_k, xn_, mq_k_, n, xq_);
     lin(B.attn_v, xn_, mq_v_, n, xq_);
-    if (kv_q8_) {
+    if (kv_q4_) {
+        store_q4(mq_k_, B.mqa_k_q4, hd, pos, n, st_);
+        store_q4(mq_v_, B.mqa_v_q4, hd, pos, n, st_);
+    } else if (kv_q8_) {
         store_q8(mq_k_, B.mqa_k_q8, B.mqa_k_s, hd, pos, n, st_);
         store_q8(mq_v_, B.mqa_v_q8, B.mqa_v_s, hd, pos, n, st_);
     } else {
@@ -2088,7 +2430,7 @@ void NemoChonk::block_rows(int64_t pos, int n) {
     }
     lin(B.idx_attn_k, xn_, iq_k_, n, xq_);
     layer_norm(iq_k_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), iq_k_, idim, n, geo_.norm_eps, st_);
-    if (kv_q8_) {
+    if (kv_q4_ || kv_q8_) {
         store_q8(iq_k_, B.idx_k_q8, B.idx_k_s, idim, pos, n, st_);
     } else {
         ck(cudaMemcpyAsync(B.idx_k + (size_t) pos * idim, iq_k_, (size_t) n * idim * sizeof(float),
@@ -2138,6 +2480,10 @@ void NemoChonk::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + n_embd_;
+#if !defined(STRATA_GPU_METAL)
+    mtp_draw_slot_ = i;   // the stochastic draw's counter salt (read by pick_guess)
+    mtp_drew_stochastic_ = false;
+#endif
     // 1. draft_input: e = RMSNorm(embd, enorm), h = RMSNorm(hidden, hnorm), x = eh_proj([e; h]),
     //    xn_ = RMSNorm(x, attn_norm).  Returns x (points into r_).
     float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
@@ -2166,6 +2512,16 @@ void NemoChonk::draft_step(int32_t token, int i) {
     //    draft_rows() (the getter): the whole vocabulary by default (guess_vocab() = 0, lot 8), NC_DRAFT_VOCAB=N
     //    limits it.  Lot 7 limited it to 131072 to hide a divergence blamed on n_out = 262144; the cause was
     //    the recurrent mixer's missing window snapshots (see run_householder).
+#if !defined(STRATA_GPU_METAL)
+    if (mtp_screen_active_) {
+        // --draft-screen: pick_guess() scores own through the packed 2-bit shortlist and rescores exactly
+        // against output_.p, so the native head product is skipped.  Quantize own to Q8_1 for the screening
+        // pass into screen_xq_ (not xq_: xq_ belongs to the mixer's projections and would collide).
+        kernels::native_quantize_q8_1(own, screen_xq_, n_embd_, 1, st_);
+        draft_logits_rows_ = (int) screen_rows_;
+        return;
+    }
+#endif
     Dev head = output_;
     head.n_out = draft_rows();
     lin(head, own, d_logits_, 1);
@@ -2175,9 +2531,97 @@ void NemoChonk::draft_step(int32_t token, int i) {
 
 // Lot 7: picks the draft's guess from d_logits_ (the draft's own logits buffer, written by draft_step)
 // instead of the shared logits_ scratch.  Returns true so the core's draft() does not re-pick from logits_.
+// Off Metal, --draft-screen replaces the native product with the 2-bit shortlist + exact rescoring, and
+// --leviathan --stochastic-mtp (dflash2_draw_context()'s temperature > 0) draws the guess stochastically
+// from the exact top-16 instead of the greedy argmax, keeping the 16-entry proposal for on_draft_picked().
 bool NemoChonk::pick_guess(Likeliest* out) {
+#if !defined(STRATA_GPU_METAL)
+    mtp_drew_stochastic_ = false;
+    const auto& dctx = dflash2_draw_context();
+    const bool want_stoch = dctx.temperature > 0.0f;
+    if (mtp_screen_active_) {
+        if (want_stoch) {
+            // 2-bit shortlist top-16 + exact rescoring against output_.p, then the Philox draw over the
+            // exact top-16 (the proposal goes to d_mtp_q_ids_/d_mtp_q_p_ for on_draft_picked).
+            ensure_leviathan_scratch();
+            draft_head_screen_topk(screen_table_, output_.p, output_.type, screen_xq_, hn_ + n_embd_, n_embd_,
+                                   screen_rows_, 1, 16, output_.scale, nullptr, screen_scratch_, mtp_top_val_,
+                                   mtp_top_tok_, st_);
+            draft_head_screen_sample_topk16(mtp_top_val_, mtp_top_tok_, 16, dctx.temperature, dctx.seed,
+                                            dctx.counter + (uint64_t) mtp_draw_slot_, d_screen_id_,
+                                            d_screen_prob_, d_mtp_q_ids_, d_mtp_q_p_, st_);
+            ck(cudaMemcpyAsync(&out->token, d_screen_id_, sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+               "nemochonk: draft screen id to host");
+            ck(cudaMemcpyAsync(&out->prob, d_screen_prob_, sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+               "nemochonk: draft screen prob to host");
+            ck(cudaMemcpyAsync(h_mtp_q_ids_, d_mtp_q_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "nemochonk: mtp q_ids to host");
+            ck(cudaMemcpyAsync(h_mtp_q_p_, d_mtp_q_p_, 16 * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+               "nemochonk: mtp q_p to host");
+            ck(cudaStreamSynchronize(cs(st_)), "nemochonk: draft pick to host");
+            mtp_drew_stochastic_ = true;
+            return true;
+        }
+        // Greedy: the screen's exact argmax + softmax probability over all screen_rows_ rows.
+        draft_head_screen_top1(screen_table_, output_.p, output_.type, screen_xq_, hn_ + n_embd_, n_embd_,
+                               screen_rows_, output_.scale, nullptr, screen_scratch_, d_screen_id_,
+                               d_screen_logit_, d_screen_prob_, st_);
+        ck(cudaMemcpyAsync(&out->token, d_screen_id_, sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+           "nemochonk: draft screen id to host");
+        ck(cudaMemcpyAsync(&out->prob, d_screen_prob_, sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "nemochonk: draft screen prob to host");
+        ck(cudaStreamSynchronize(cs(st_)), "nemochonk: draft pick to host");
+        return true;
+    }
+    if (want_stoch) {
+        // --leviathan --stochastic-mtp without --draft-screen: the exact top-16 draw straight from
+        // d_logits_.  q4_mtp_logits_topk16_sample takes a Likeliest* (out is the engine's pinned h_guess_,
+        // which its kernels write directly, like likeliest() below), not separate id/prob pointers.
+        ensure_leviathan_scratch();
+        const int64_t nrows = draft_logits_rows_ > 0 ? (int64_t) draft_logits_rows_ : (int64_t) output_.n_out;
+        q4_mtp_logits_topk16_sample(d_logits_, nullptr, nrows, dctx.temperature, dctx.seed,
+                                    dctx.counter + (uint64_t) mtp_draw_slot_, mtp_topk_scratch_, out,
+                                    d_mtp_q_ids_, d_mtp_q_p_, st_);
+        ck(cudaMemcpyAsync(h_mtp_q_ids_, d_mtp_q_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+           "nemochonk: mtp q_ids to host");
+        ck(cudaMemcpyAsync(h_mtp_q_p_, d_mtp_q_p_, 16 * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "nemochonk: mtp q_p to host");
+        ck(cudaStreamSynchronize(cs(st_)), "nemochonk: draft pick to host");
+        mtp_drew_stochastic_ = true;
+        return true;
+    }
+#endif
     likeliest(d_logits_, draft_logits_rows_ > 0 ? draft_logits_rows_ : (int) output_.n_out, out, st_);
     return true;
 }
+
+#if !defined(STRATA_GPU_METAL)
+// The tiny Leviathan buffers, on first stochastic pick: q4_mtp_logits_topk16_sample's 8 KiB scratch and
+// the draw's 16-entry proposal on the card (~9 KiB all told).
+void NemoChonk::ensure_leviathan_scratch() {
+    if (!d_mtp_q_ids_) {
+        d_mtp_q_ids_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "nemochonk: Leviathan q_ids");
+        d_mtp_q_p_ = (float*) dmalloc(16 * sizeof(float), "nemochonk: Leviathan q_p");
+    }
+    if (!mtp_topk_scratch_)
+        mtp_topk_scratch_ = dmalloc(q4_mtp_logits_topk16_scratch_bytes(), "nemochonk: Leviathan topk scratch");
+}
+
+// Publishes the stochastic draw's 16-entry proposal into dflash2_draw_context() for Leviathan's rejection
+// sampling.  Called by the core's draft() right after pick_guess(), on the same thread, once the stream is
+// synced (engine.cpp: draft_step -> pick_guess -> sync_st("draft") -> on_draft_picked(i)).
+void NemoChonk::on_draft_picked(int i) {
+    if (!mtp_drew_stochastic_) return;
+    mtp_drew_stochastic_ = false;
+    if (i < 0 || i >= DFlash2Drafter::kMaxDrafts) return;
+    auto& dctx = dflash2_draw_context();
+    std::memcpy(dctx.q_ids + (size_t) i * 16u, h_mtp_q_ids_, 16u * sizeof(int32_t));
+    std::memcpy(dctx.q_p + (size_t) i * 16u, h_mtp_q_p_, 16u * sizeof(float));
+    dctx.n_drafts = std::max(dctx.n_drafts, i + 1);
+    dctx.top_k = 16;
+    dctx.valid = true;
+}
+#endif
 
 }  // namespace strata::poly

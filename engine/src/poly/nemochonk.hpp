@@ -41,6 +41,11 @@
 //   hooks, which stay false here.  The draft block's routed experts are MXFP4 (GGUF type 39), readable on
 //   the CPU (dequant_row) and on the GPU (native_mmvq_ids slots_kind 1).
 //
+// Lot 10 (NC_DRAFT_VRAM_MIB): a small VRAM arena dedicated to the draft block's MXFP4 experts, independent
+//   of the trunk's expert cache (which NC_DRAFT_CACHE=1 still shares instead).  Off by default; the draft
+//   block's routed experts then run on the GPU through gpu_draft_routed_experts (their own LRU arena, their
+//   own pinned staging) instead of the CPU path.
+//
 // The reference for the layout is llama.cpp's src/models/nemochonk.cpp at master 752103e9 (PRs #35028 and
 // #35052, merged 2026-12-17/18); the inventory rules were cross-checked tensor by tensor against the real
 // GGUF headers (IQ2_M official, 1075 tensors with the built-in MTP block; IQ2_S, 1048 without).
@@ -56,6 +61,7 @@
 namespace strata::poly {
 
 class Shards;
+struct block_q4_0;
 
 /// The geometry of a nemochonk file, read from its metadata.  Shared by the engine class (load_geometry) and
 /// by the read-only structure check, so both validate the same rules.
@@ -203,6 +209,8 @@ private:
         int8_t* mqa_k_q8 = nullptr;   uint16_t* mqa_k_s = nullptr;  ///< Q8_0 MQA K codes + fp16 scales (head_dim / 32)
         int8_t* mqa_v_q8 = nullptr;   uint16_t* mqa_v_s = nullptr;  ///< Q8_0 MQA V codes + fp16 scales (head_dim / 32)
         int8_t* idx_k_q8 = nullptr;   uint16_t* idx_k_s = nullptr;  ///< Q8_0 indexer K codes + fp16 scales (idx_dim / 32)
+        block_q4_0* mqa_k_q4 = nullptr;                               ///< Q4_0 MQA K blocks (head_dim / 32)
+        block_q4_0* mqa_v_q4 = nullptr;                               ///< Q4_0 MQA V blocks (head_dim / 32)
     };
 
     /// The named error the mixer hooks raise until their lot lands.
@@ -239,6 +247,18 @@ private:
     /// when the cache is disabled or a type has no native_mmvq_ids kernel.
     void gpu_routed_experts(Block& B, int il, int n);
 
+    /// Lot 10 (NC_DRAFT_VRAM_MIB): the draft block's routed experts on the GPU through its OWN dedicated
+    /// VRAM mini-cache (xdarena_ / xdslots_ / xdmap_), independent of the trunk's cache — gpu_routed_experts
+    /// is not reused because its arena, block axis (xmoe_blocks_ / xmap_) and staging (xstage_, sized on the
+    /// trunk's smaller chunks) all belong to the trunk.  Called from run_draft_moe with n == 1 (draft_step):
+    /// the router's ids come down to pinned host memory, the picked experts are ensured in the draft arena
+    /// (the hits' ticks are refreshed before any victim is picked, so a victim is never an expert this call
+    /// reads), the misses are read from the file into the pinned staging buffers and copied to the card, the
+    /// block's device table is uploaded once, and the pair-by-pair products run exactly as
+    /// gpu_routed_experts' n == 1 path.  Falls back to cpu_routed_experts when the mini-cache is disabled or
+    /// could not be allocated.  gpu_routed_experts itself is unchanged.
+    void gpu_draft_routed_experts(Block& B, int il, int n);
+
     /// Allocates the expert cache's VRAM arena and device tables (lot 5c), on the first
     /// gpu_routed_experts call: sized from cudaMemGetInfo's free VRAM at that point (the engine's own
     /// allocations are done) capped by NC_EXPERT_VRAM_MIB, leaving a safety margin for the attention
@@ -273,6 +293,35 @@ private:
     int draft_logits_rows_ = 0;   ///< rows draft_step() wrote to d_logits_ (pick_guess() reads this many)
     /// Lot 7: picks the draft's guess from d_logits_ (the draft's own buffer, not the shared logits_).
     bool pick_guess(Likeliest* out) override;
+#if !defined(STRATA_GPU_METAL)
+    // --draft-screen (STRATA_POLY_DRAFT_SCREEN=1) and --leviathan --stochastic-mtp: the draft's guess through
+    // the universal 2-bit shortlist + exact rescoring (draft_head_screen_*, which packs the shared output_.p
+    // once in load_drafter), or, without the screen, a stochastic top-16 draw straight from d_logits_
+    // (q4_mtp_logits_topk16_sample).  on_draft_picked() publishes the draw's 16-entry proposal into
+    // dflash2_draw_context() for Leviathan's rejection sampling.  Guarded exactly like Qwen4: these entry
+    // points do not exist on Metal (draft_head_screen.hpp stubs only pack/topk/top1 there, not even
+    // sample_topk16, and qwen4_kernels.hpp declares the Leviathan sampler only off Metal).
+    void on_draft_picked(int i) override;
+    /// The tiny Leviathan buffers (the topk scratch and the 16-entry proposal on the card), on first use.
+    void ensure_leviathan_scratch();
+    void* screen_table_ = nullptr;     ///< the packed 2-bit shortlist of output_.p (draft_head_screen_pack)
+    void* screen_scratch_ = nullptr;   ///< draft_head_screen_top1/topk's scratch
+    int64_t screen_rows_ = 0;          ///< the table's rows (draft_rows() when load_drafter packed it)
+    bool mtp_screen_active_ = false;   ///< draft_step skips the native head product; pick_guess uses the screen
+    float* mtp_top_val_ = nullptr;     ///< the screen's exact top-16 logits (device)
+    int32_t* mtp_top_tok_ = nullptr;   ///< the screen's exact top-16 token ids (device)
+    int32_t* d_screen_id_ = nullptr;   ///< the picked token id (device)
+    float* d_screen_logit_ = nullptr;  ///< the picked token's exact logit (device; Likeliest carries no logit)
+    float* d_screen_prob_ = nullptr;   ///< the picked token's probability (device)
+    void* screen_xq_ = nullptr;        ///< own quantized to Q8_1 (one n_embd_ row), the screen's x_q8_1 input
+    void* mtp_topk_scratch_ = nullptr; ///< q4_mtp_logits_topk16_sample's scratch (8 KiB)
+    int32_t* d_mtp_q_ids_ = nullptr;   ///< the draw's 16 proposal token ids (device)
+    float* d_mtp_q_p_ = nullptr;       ///< the draw's 16 proposal probabilities (device)
+    int32_t h_mtp_q_ids_[16] = {};     ///< the proposal on the host, published by on_draft_picked
+    float h_mtp_q_p_[16] = {};
+    bool mtp_drew_stochastic_ = false; ///< pick_guess drew stochastically: on_draft_picked must publish
+    int mtp_draw_slot_ = 0;            ///< the draft slot i of the last draft_step (the draw's counter salt)
+#endif
 
     /// Lot 6 (logits parity protocol): the directory NC_DUMP_LAYERS names, or empty when the per-layer
     /// stream dump is off.  Read once in load_geometry(); --dump-logits of strata-poly sets the variable.
@@ -349,6 +398,23 @@ private:
     uint64_t xtick_ = 0;            ///< the LRU clock
     uint64_t xhit_ = 0, xmiss_ = 0, xevict_ = 0, xbytes_ = 0;   ///< stats, printed by print_cache_stats()
     bool xgpu_ok_ = false;          ///< every MoE block's types have a native_mmvq_ids kernel
+    // Lot 10 (NC_DRAFT_VRAM_MIB): a small VRAM arena dedicated to the MTP draft block's (il == n_layer)
+    // MXFP4 experts, independent of the trunk's cache above.  Off by default (cap 0) and off when
+    // NC_DRAFT_CACHE=1 shares the trunk's arena instead.  The draft block is never in xmoe_blocks_ /
+    // xchunk_bytes_ when xdraft_cached_ is false, so its larger chunks never shrink the trunk's arena.
+    size_t xdcap_bytes_ = 0;        ///< the NC_DRAFT_VRAM_MIB cap, in bytes (0: disabled)
+    size_t xdchunk_bytes_ = 0;      ///< one draft chunk's bytes: blocks_[n_layer]'s up_stride + down_stride
+    int xdchunks_ = 0;              ///< the draft arena's chunk count
+    bool xdgpu_ok_ = false;         ///< the draft block exists, has a MoE, fits the scratch and its types
+                                     ///< have a native_mmvq_ids kernel
+    uint8_t* xdarena_ = nullptr;    ///< the draft arena the xdslots_ are carved from
+    std::vector<XSlot> xdslots_;    ///< one per draft chunk (XSlot.il is always n_layer here)
+    std::vector<int> xdmap_;        ///< expert e -> draft chunk index, or -1 (n_expert entries)
+    uint64_t xdtick_ = 0;           ///< the draft arena's LRU clock
+    uint64_t xdhit_ = 0, xdmiss_ = 0, xdevict_ = 0, xdbytes_ = 0;   ///< stats, printed by print_cache_stats()
+    uint8_t* xdstage_[2] = {nullptr, nullptr};   ///< pinned staging, one draft chunk each (read_expert's dst)
+    void* xdstage_ev_[2] = {nullptr, nullptr};   ///< the copy out of a staging buffer (cudaEvent_t)
+    bool xdstage_busy_[2] = {false, false};
     // lot 9: the staged expert loader and the expert sub-batching (see gpu_routed_experts)
     /// Loads the cache chunks of `miss` (block il's experts, in `slot` chunks) from the model file: parallel reads
     /// into pinned staging buffers (the file cache's large requests, not the mapping's page faults), then
@@ -408,6 +474,7 @@ private:
     // between the phases, so the run is slower than without NC_PROF)
     bool xprof_ = false;
     bool kv_q8_ = false;   ///< true when --kv q8_0 or NC_KV_Q8=1 stores MQA K/V + indexer K in Q8_0
+    bool kv_q4_ = false;   ///< true when --kv q4_0 or NC_KV_Q4=1 stores MQA K/V in Q4_0 + indexer K in Q8_0
     double xp_route_ = 0, xp_load_ = 0, xp_comp_ = 0;
     uint64_t xp_calls_ = 0, xp_rows_ = 0;
 };

@@ -265,6 +265,88 @@ int test_kv_q8(std::mt19937& rng) {
     return fails;
 }
 
+int test_kv_q4(std::mt19937& rng) {
+    // Verify store_q4 + nc_mqa_attend_q4: scalar vs tiled bit-exact (memcmp), and vs the FP32
+    // nc_mqa_attend reference within Q4_0 tolerance, in dense mode (sel null) and sparse mode (the
+    // indexer's top-k selection with valid, -1, past-n_kv and future entries, the latter dropped under
+    // causal_sel).
+    int fails = 0;
+    const int dim = 256, n_head = 16, n_kv = 256, rows = 16;
+    const float scale = 1.0f / std::sqrt((float) dim);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> hq((size_t) rows * n_head * dim), hk((size_t) n_kv * dim), hv((size_t) n_kv * dim);
+    for (float& x : hq) x = dist(rng);
+    for (float& x : hk) x = dist(rng);
+    for (float& x : hv) x = dist(rng);
+
+    const size_t qbytes = hq.size() * sizeof(float), kbytes = hk.size() * sizeof(float);
+    const size_t q4bytes = (size_t) n_kv * (dim / 32) * sizeof(k::block_q4_0);
+    float *dq = nullptr, *dk = nullptr, *dv = nullptr, *do_f32 = nullptr, *do_q4_s = nullptr, *do_q4_t = nullptr;
+    k::block_q4_0 *dk_q4 = nullptr, *dv_q4 = nullptr;
+    ck(cudaMalloc(&dq, qbytes), "malloc dq");
+    ck(cudaMalloc(&dk, kbytes), "malloc dk");
+    ck(cudaMalloc(&dv, kbytes), "malloc dv");
+    ck(cudaMalloc(&do_f32, qbytes), "malloc do_f32");
+    ck(cudaMalloc(&do_q4_s, qbytes), "malloc do_q4_s");
+    ck(cudaMalloc(&do_q4_t, qbytes), "malloc do_q4_t");
+    ck(cudaMalloc(&dk_q4, q4bytes), "malloc dk_q4");
+    ck(cudaMalloc(&dv_q4, q4bytes), "malloc dv_q4");
+    ck(cudaMemcpy(dq, hq.data(), qbytes, cudaMemcpyHostToDevice), "h2d q");
+    ck(cudaMemcpy(dk, hk.data(), kbytes, cudaMemcpyHostToDevice), "h2d k");
+    ck(cudaMemcpy(dv, hv.data(), kbytes, cudaMemcpyHostToDevice), "h2d v");
+
+    strata::poly::store_q4(dk, dk_q4, dim, 0, n_kv, nullptr);
+    strata::poly::store_q4(dv, dv_q4, dim, 0, n_kv, nullptr);
+
+    // One mode through the FP32 reference and both Q4_0 paths (scalar, then tiled); bit_diff counts the
+    // scalar-vs-tiled differences (memcmp, so signed zeros count), max_err the worst |Q4_0 - FP32| element.
+    auto run_case = [&](int64_t pos, bool sparse, int n_sel, int sel_mode, const char* tag) -> int {
+        std::vector<int32_t> sel;
+        int32_t* dsel = nullptr;
+        if (sparse) {
+            sel.resize((size_t) rows * n_sel);
+            fill_sel(rng, sel, rows, n_sel, n_kv, pos, sel_mode);
+            dsel = up(sel);
+        }
+        set_mqa_tile(false);
+        strata::poly::nc_mqa_attend(dq, dk, dv, dsel, sparse ? n_sel : 0, do_f32, dim, n_head, n_kv, scale,
+                                    pos, rows, nullptr, true);
+        strata::poly::nc_mqa_attend_q4(dq, dk_q4, dv_q4, dsel, sparse ? n_sel : 0, do_q4_s, dim, n_head, n_kv,
+                                       scale, pos, rows, nullptr, true);
+        set_mqa_tile(true);
+        strata::poly::nc_mqa_attend_q4(dq, dk_q4, dv_q4, dsel, sparse ? n_sel : 0, do_q4_t, dim, n_head, n_kv,
+                                       scale, pos, rows, nullptr, true);
+        ck(cudaGetLastError(), "nc_mqa_attend_q4 launch");
+        ck(cudaDeviceSynchronize(), "sync mqa q4");
+        set_mqa_tile(false);
+        if (dsel) free_dev(dsel);
+
+        std::vector<float> f32(hq.size()), q4s(hq.size()), q4t(hq.size());
+        ck(cudaMemcpy(f32.data(), do_f32, qbytes, cudaMemcpyDeviceToHost), "d2h f32");
+        ck(cudaMemcpy(q4s.data(), do_q4_s, qbytes, cudaMemcpyDeviceToHost), "d2h q4s");
+        ck(cudaMemcpy(q4t.data(), do_q4_t, qbytes, cudaMemcpyDeviceToHost), "d2h q4t");
+        int bit_diff = 0;
+        float max_err = 0.0f;
+        for (size_t i = 0; i < hq.size(); ++i) {
+            if (std::memcmp(&q4s[i], &q4t[i], sizeof(float)) != 0) ++bit_diff;
+            max_err = std::max(max_err, std::fabs(f32[i] - q4t[i]));
+        }
+        const bool ok = (bit_diff == 0) && (max_err < 0.15f);
+        std::fprintf(stderr,
+                     "  mqa_q4 %-24s (256x16, n_kv=256, rows=16, pos=%lld): scalar-vs-tiled bit_diff=%d "
+                     "max_err_vs_f32=%.6f %s\n",
+                     tag, (long long) pos, bit_diff, max_err, ok ? "OK" : "FAIL");
+        return ok ? 0 : 1;
+    };
+
+    fails += run_case(100, false, 0, 0, "dense causal");
+    fails += run_case(200, true, 64, 1, "sparse k64 invalid causal");
+
+    free_dev(dq); free_dev(dk); free_dev(dv); free_dev(do_f32); free_dev(do_q4_s); free_dev(do_q4_t);
+    free_dev(dk_q4); free_dev(dv_q4);
+    return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -318,6 +400,9 @@ int main() {
 
     std::fprintf(stderr, "nc_mqa_attend_q8 & nc_idx_score_q8 (Q8_0 KV + indexer cache):\n");
     fails += test_kv_q8(rng);
+
+    std::fprintf(stderr, "nc_mqa_attend_q4 (Q4_0 KV):\n");
+    fails += test_kv_q4(rng);
 
     if (fails) {
         std::fprintf(stderr, "poly_nemochonk_mqa_test: %d FAILURES\n", fails);

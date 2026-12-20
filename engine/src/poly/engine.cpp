@@ -5613,11 +5613,12 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         name != "laguna" && name != "inkling2_loop" && name != "inkling2" && name != "nemochonk")
         throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna, "
                                  "Inkling 2 and nemochonk models in v1; this is a '" + name + "' model");
-    // q4_0 is Qwen35's, Qwen4's and Inkling 2's (the other architectures read a q8_0 cache, not this one, and would
-    // run fp16 without a word)
-    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2")
-        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
-                                 name + "' model");
+    // q4_0 is Qwen35's, Qwen4's, Inkling 2's and NemoChonk's (the other architectures read a q8_0 cache, not this
+    // one, and would run fp16 without a word)
+    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2" &&
+        name != "nemochonk")
+        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp, Inkling 2 and nemochonk models in "
+                                 "v1; this is a '" + name + "' model");
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
     if (o.kv_resident > 0 && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +

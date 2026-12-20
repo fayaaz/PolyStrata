@@ -788,6 +788,11 @@ void nc_mqa_attend(const float* q, const float* k, const float* v, const int32_t
 void nc_mqa_attend_q8(const float* q, const int8_t* k_q8, const uint16_t* k_s, const int8_t* v_q8,
                       const uint16_t* v_s, const int32_t* sel, int n_sel, float* out, int dim, int n_head,
                       int n_kv, float scale, int64_t pos, int rows, void* stream, bool causal_sel = false);
+/// Q4_0 variant of nc_mqa_attend: k_q4/v_q4 hold n_kv * (dim / 32) block_q4_0 blocks
+/// (written by store_q4).  dim must be a multiple of 32.  Respects NC_MQA_TILE=1 for dims 64/128/256, rows >= 8.
+void nc_mqa_attend_q4(const float* q, const block_q4_0* k_q4, const block_q4_0* v_q4,
+                      const int32_t* sel, int n_sel, float* out, int dim, int n_head,
+                      int n_kv, float scale, int64_t pos, int rows, void* stream, bool causal_sel = false);
 /// NemoChonk's expert sub-batching (lot 9).  dst row s = src row idx[s] (rows of row_bytes bytes, a multiple of 4).
 void nc_gather_rows(const void* src, void* dst, const int32_t* idx, int count, size_t row_bytes, void* stream);
 /// acc[t][i] += sum_j w[t * n_used + j] * x[inv[t * n_used + j]][i] (rows of n floats), j in order.

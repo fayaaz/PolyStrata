@@ -7153,6 +7153,204 @@ void nc_mqa_attend_q8(const float* q, const int8_t* k_q8, const uint16_t* k_s, c
         q, k_q8, k_s, v_q8, v_s, sel, n_sel, out, dim, n_head, n_kv, scale, pos, causal_sel);
 }
 
+// ---- NemoChonk Q4_0 KV attention (nc_mqa_attend_q4) ----
+
+// Q4_0 read for the MQA kernels: the dequantized value at dim index d of a row of block_q4_0 blocks written
+// by store_q4.  sizeof(block_q4_0) == 18 keeps every block 2-byte aligned, so the fp16 scale is read as one
+// uint16_t (the way store_q4_kernel writes it) and goes through kv_q8_finite_half, which maps a non-finite
+// stored scale to 0.0f.  The nibble mapping is store_q4_kernel's / dequant_q4_to_q8_kernel's: element j is
+// the low nibble of qs[j], element j + 16 the high nibble, and the code is nibble - 8.
+__device__ __forceinline__ float nc_q4_dequant(const block_q4_0* __restrict__ row, int d) {
+    const int b = d >> 5, off = d & 31;
+    const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(row) +
+                                                               (size_t) b * sizeof(block_q4_0));
+    const block_q4_0& blk = row[b];
+    const int q = off < 16 ? (int) (blk.qs[off] & 0x0F) - 8 : (int) (blk.qs[off - 16] >> 4) - 8;
+    return (float) q * __half2float(kv_q8_finite_half(d_bits));
+}
+
+// The Q4_0 variant of nc_mqa_attend_kernel: same online softmax, same expressions, the k/v rows read as
+// block_q4_0 blocks through nc_q4_dequant (k_q4/v_q4 hold n_kv * (dim / 32) blocks a row).
+__global__ void nc_mqa_attend_q4_kernel(const float* __restrict__ q, const block_q4_0* __restrict__ k_q4,
+                                        const block_q4_0* __restrict__ v_q4, const int32_t* __restrict__ sel,
+                                        int n_sel, float* __restrict__ out, int dim, int n_head, int n_kv,
+                                        float scale, int64_t pos, bool causal_sel) {
+    __shared__ float sh_score;
+    const int t = blockIdx.y, h = blockIdx.x;
+    const int nb = dim >> 5;
+    const float* qt = q + ((size_t) t * n_head + h) * dim;
+    float* o = out + ((size_t) t * n_head + h) * dim;
+    const int64_t p = pos + t;
+    const int n_keys = sel ? n_sel : (int) min((int64_t) n_kv, p + 1);
+    if (n_keys <= 0) {
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) o[d] = 0.0f;
+        return;
+    }
+    const int d0 = threadIdx.x * dim / blockDim.x;
+    const int d1 = (threadIdx.x + 1) * dim / blockDim.x;
+    const int width = d1 - d0;
+    float acc[8];   // dim <= 2048 at 256 threads
+    for (int i = 0; i < width; ++i) acc[i] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    for (int j = 0; j < n_keys; ++j) {
+        // key_idx and valid are block-uniform (they depend on t and j only), as in the fp32 and Q8_0 scalar
+        // kernels, so no warp diverges at the syncthreads below.
+        const int key_idx = sel ? sel[(size_t) t * n_sel + j] : j;
+        const bool valid = key_idx >= 0 && key_idx < n_kv && (!causal_sel || key_idx <= p);
+        if (threadIdx.x < WARP) {
+            float dot = 0.0f;
+            if (valid) {
+                const block_q4_0* kj = k_q4 + (size_t) key_idx * nb;
+                for (int d = threadIdx.x; d < dim; d += WARP) dot += qt[d] * nc_q4_dequant(kj, d);
+                dot = warp_sum(dot) * scale;
+            }
+            if (threadIdx.x == 0) sh_score = dot;
+        }
+        __syncthreads();
+        const float score = sh_score;
+        __syncthreads();   // sh_score free for the next key
+        if (!valid) continue;
+        const float m_new = fmaxf(m, score);
+        const float alpha = m == -INFINITY ? 0.0f : expf(m - m_new);
+        const float pj = expf(score - m_new);
+        l = l * alpha + pj;
+        m = m_new;
+        const block_q4_0* vj = v_q4 + (size_t) key_idx * nb;
+        for (int i = 0; i < width; ++i) acc[i] = acc[i] * alpha + pj * nc_q4_dequant(vj, d0 + i);
+    }
+    const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+    for (int i = 0; i < width; ++i) o[d0 + i] = acc[i] * inv_l;
+}
+
+// The Q4_0 variant of nc_mqa_attend_q8_tiled_kernel: same key packets, same key-by-key online softmax update
+// in the scalar kernel's order and with its expressions, so every output bit is the Q4_0 scalar kernel's.
+// The scoring warp loads its key row dequantized into registers once (nc_q4_dequant at d = lane + u * WARP,
+// the scalar kernel's lane-strided order) and reuses it across the local heads.
+template <int DIM>
+__global__ void __launch_bounds__(NC_MQA_TILE_THREADS)
+nc_mqa_attend_q4_tiled_kernel(const float* __restrict__ q, const block_q4_0* __restrict__ k_q4,
+                              const block_q4_0* __restrict__ v_q4, const int32_t* __restrict__ sel, int n_sel,
+                              float* __restrict__ out, int n_head, int n_kv, float scale, int64_t pos,
+                              bool causal_sel) {
+    constexpr int G = NC_MQA_TILE_THREADS / NC_MQA_TILE_HEADS;
+    constexpr int MAXW = (DIM + G - 1) / G;
+    constexpr int NB = DIM >> 5;
+    __shared__ float sh_q[NC_MQA_TILE_HEADS][DIM];
+    __shared__ float sh_score[2][NC_MQA_TILE_HEADS][NC_MQA_TILE_KEYS];
+    const int t = blockIdx.y, h0 = int(blockIdx.x) * NC_MQA_TILE_HEADS;
+    const int lh_count = min(NC_MQA_TILE_HEADS, n_head - h0);
+    const int64_t p = pos + t;
+    const int n_keys = sel ? n_sel : (int) min((int64_t) n_kv, p + 1);
+    float* const o = out + (size_t) t * n_head * DIM;
+    if (n_keys <= 0) {   // block-uniform, as in the scalar kernel: every output element is 0.0f
+        for (int e = threadIdx.x; e < lh_count * DIM; e += NC_MQA_TILE_THREADS)
+            o[(size_t) (h0 + e / DIM) * DIM + e % DIM] = 0.0f;
+        return;
+    }
+    for (int e = threadIdx.x; e < NC_MQA_TILE_HEADS * DIM; e += NC_MQA_TILE_THREADS) {
+        const int lh = e / DIM;
+        sh_q[lh][e % DIM] = h0 + lh < n_head ? q[((size_t) t * n_head + h0 + lh) * DIM + e % DIM] : 0.0f;
+    }
+    __syncthreads();
+    const int lh = threadIdx.x / G, slot = threadIdx.x % G, h = h0 + lh;
+    const int d0 = slot * DIM / G, d1 = (slot + 1) * DIM / G, width = d1 - d0;
+    float acc[MAXW];
+    for (int i = 0; i < width; ++i) acc[i] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    const int warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    for (int j0 = 0, packet = 0; j0 < n_keys; j0 += NC_MQA_TILE_KEYS, ++packet) {
+        const int keys = min(NC_MQA_TILE_KEYS, n_keys - j0), buf = packet & 1;
+        const int j = j0 + warp;
+        int key_idx = 0;
+        bool valid = false;
+        if (j < n_keys) {
+            key_idx = sel ? sel[(size_t) t * n_sel + j] : j;
+            valid = key_idx >= 0 && key_idx < n_kv && (!causal_sel || key_idx <= p);
+        }
+        if (valid) {
+            const block_q4_0* const krow = k_q4 + (size_t) key_idx * NB;
+            float kv[DIM / WARP];
+#pragma unroll
+            for (int u = 0; u < DIM / WARP; ++u) kv[u] = nc_q4_dequant(krow, lane + u * WARP);
+            for (int lh2 = 0; lh2 < lh_count; ++lh2) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int u = 0; u < DIM / WARP; ++u) dot += sh_q[lh2][lane + u * WARP] * kv[u];
+                dot = warp_sum(dot) * scale;
+                if (lane == 0) sh_score[buf][lh2][warp] = dot;
+            }
+        } else if (lane == 0) {
+            for (int lh2 = 0; lh2 < lh_count; ++lh2) sh_score[buf][lh2][warp] = 0.0f;
+        }
+        __syncthreads();   // the packet's scores are ready; the next packet writes the other buffer
+        if (h < n_head) {
+            for (int jj = 0; jj < keys; ++jj) {
+                const int kidx = sel ? sel[(size_t) t * n_sel + j0 + jj] : j0 + jj;
+                const bool kvalid = kidx >= 0 && kidx < n_kv && (!causal_sel || kidx <= p);
+                if (!kvalid) continue;   // uniform across the head's threads: no sync is skipped
+                const float score = sh_score[buf][lh][jj];
+                const float m_new = fmaxf(m, score);
+                const float alpha = m == -INFINITY ? 0.0f : expf(m - m_new);
+                const float pj = expf(score - m_new);
+                l = l * alpha + pj;
+                m = m_new;
+                const block_q4_0* const vrow = v_q4 + (size_t) kidx * NB;
+                // Each thread's contiguous slice d0..d0+width-1 lies inside one 32-value Q4_0 block for
+                // every supported dim (width = DIM / 16 <= 16 and d0 a multiple of width, so
+                // d0 % 32 + width <= 32, i.e. d0 >> 5 == (d0 + width - 1) >> 5): one scale read hoisted out
+                // of the loop, as the Q8_0 tiled kernel hoists vs[d0 >> 5]; the per-element update is the
+                // scalar kernel's expression, pj * ((float) qv * vd) with the same vd value.
+                const int vb = d0 >> 5;
+                const uint16_t vd_bits = *reinterpret_cast<const uint16_t*>(
+                    reinterpret_cast<const uint8_t*>(vrow) + (size_t) vb * sizeof(block_q4_0));
+                const float vd = __half2float(kv_q8_finite_half(vd_bits));
+                const block_q4_0& vblk = vrow[vb];
+                for (int i = 0; i < width; ++i) {
+                    const int off = (d0 + i) & 31;
+                    const int qv = off < 16 ? (int) (vblk.qs[off] & 0x0F) - 8
+                                            : (int) (vblk.qs[off - 16] >> 4) - 8;
+                    acc[i] = acc[i] * alpha + pj * ((float) qv * vd);
+                }
+            }
+        }
+    }
+    if (h < n_head) {
+        const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+        float* const oh = o + (size_t) h * DIM;
+        for (int i = 0; i < width; ++i) oh[d0 + i] = acc[i] * inv_l;
+    }
+}
+
+void nc_mqa_attend_q4(const float* q, const block_q4_0* k_q4, const block_q4_0* v_q4,
+                      const int32_t* sel, int n_sel, float* out, int dim, int n_head,
+                      int n_kv, float scale, int64_t pos, int rows, void* stream, bool causal_sel) {
+    if (dim <= 0 || dim > 2048 || (dim & 31) != 0 || n_head <= 0 || n_kv <= 0 || rows <= 0)
+        throw std::invalid_argument("nc_mqa_attend_q4: dim multiple of 32 (<=2048), positive heads, n_kv, rows");
+    if (sel && (n_sel <= 0 || n_sel > 2048))
+        throw std::invalid_argument("nc_mqa_attend_q4: 1-2048 selected rows");
+    const char* const tiled = std::getenv("NC_MQA_TILE");
+    if (tiled && *tiled == '1' && rows >= NC_MQA_TILE_MIN_ROWS) {
+        const dim3 grid((unsigned) (n_head + NC_MQA_TILE_HEADS - 1) / NC_MQA_TILE_HEADS, (unsigned) rows);
+        if (dim == 256) {
+            nc_mqa_attend_q4_tiled_kernel<256><<<grid, NC_MQA_TILE_THREADS, 0, cs(stream)>>>(
+                q, k_q4, v_q4, sel, n_sel, out, n_head, n_kv, scale, pos, causal_sel);
+            return;
+        }
+        if (dim == 128) {
+            nc_mqa_attend_q4_tiled_kernel<128><<<grid, NC_MQA_TILE_THREADS, 0, cs(stream)>>>(
+                q, k_q4, v_q4, sel, n_sel, out, n_head, n_kv, scale, pos, causal_sel);
+            return;
+        }
+        if (dim == 64) {
+            nc_mqa_attend_q4_tiled_kernel<64><<<grid, NC_MQA_TILE_THREADS, 0, cs(stream)>>>(
+                q, k_q4, v_q4, sel, n_sel, out, n_head, n_kv, scale, pos, causal_sel);
+            return;
+        }
+    }
+    nc_mqa_attend_q4_kernel<<<dim3((unsigned) n_head, (unsigned) rows), 256, 0, cs(stream)>>>(
+        q, k_q4, v_q4, sel, n_sel, out, dim, n_head, n_kv, scale, pos, causal_sel);
+}
+
 // ---- NemoChonk's expert sub-batching (lot 9) ----
 
 // dst row s = src row idx[s], rows of `words` 32-bit words (a Q8_1 vector's bytes): the latents of the tokens a
