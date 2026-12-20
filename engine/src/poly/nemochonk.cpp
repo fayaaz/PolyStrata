@@ -1337,31 +1337,82 @@ void NemoChonk::ensure_cache_allocated() {
             }
         }
         // NC_HOST_CACHE_MIB: the host tier (see load_experts); never more than what leaves 6 GiB of RAM free
+        // (and on Windows, 2 GiB of Commit Charge free: WDDM + HIP commit ~VRAM-sized backing before this runs).
         if (const char* hm = std::getenv("NC_HOST_CACHE_MIB"); hm && *hm && std::atoll(hm) > 0) {
-            size_t want = (size_t) std::atoll(hm) << 20;
+            const size_t req_want = (size_t) std::atoll(hm) << 20;
+            size_t want = req_want;
 #ifdef _WIN32
             MEMORYSTATUSEX ms{};
             ms.dwLength = sizeof(ms);
             if (GlobalMemoryStatusEx(&ms)) {
-                const size_t keep = (size_t) 6 << 30;
-                want = std::min<size_t>(want, ms.ullAvailPhys > keep ? (size_t) ms.ullAvailPhys - keep : 0);
+                const uint64_t phys_keep = (uint64_t) 6 << 30;
+                const uint64_t commit_keep = (uint64_t) 2 << 30;
+                const uint64_t avail_phys_cap = ms.ullAvailPhys > phys_keep ? ms.ullAvailPhys - phys_keep : 0;
+                const uint64_t avail_commit_cap =
+                    ms.ullAvailPageFile > commit_keep ? ms.ullAvailPageFile - commit_keep : 0;
+                const uint64_t cap = std::min(avail_phys_cap, avail_commit_cap);
+                if (cap < want) {
+                    const char* by = avail_commit_cap < avail_phys_cap ? "Windows commit charge"
+                                     : avail_phys_cap < avail_commit_cap
+                                         ? "available RAM"
+                                         : "available RAM and Windows commit charge";
+                    std::fprintf(stderr,
+                                 "nemochonk: expert host tier capped by %s: requested %zu MiB -> %zu MiB "
+                                 "(availPhys %llu MiB, availCommit %llu MiB)\n",
+                                 by, want >> 20, (size_t) (cap >> 20),
+                                 (unsigned long long) (ms.ullAvailPhys >> 20),
+                                 (unsigned long long) (ms.ullAvailPageFile >> 20));
+                    want = (size_t) cap;
+                }
             }
 #endif
-            const size_t nchunks = want / xchunk_bytes_;
-            if (nchunks > 0) {
-                try {
-                    xhost_ = (uint8_t*) hmalloc(nchunks * xchunk_bytes_, "the expert host cache");
+            size_t nchunks = want / xchunk_bytes_;
+            if (nchunks == 0) {
+                std::fprintf(stderr,
+                             "nemochonk: expert host tier disabled (%zu MiB usable after cap, requested %zu MiB, "
+                             "chunk %zu bytes): off\n",
+                             want >> 20, req_want >> 20, xchunk_bytes_);
+            } else {
+                const size_t min_bytes = (size_t) 128 << 20;
+                const size_t initial_chunks = nchunks;
+                std::string last_err;
+                while (nchunks > 0) {
+                    try {
+                        xhost_ = (uint8_t*) hmalloc(nchunks * xchunk_bytes_, "the expert host cache");
+                        break;
+                    } catch (const FatalGpuError&) {
+                        throw;
+                    } catch (const std::exception& ex) {
+                        last_err = ex.what();
+                        xhost_ = nullptr;
+                        const size_t next = nchunks / 2;
+                        if (next == 0 || next * xchunk_bytes_ < min_bytes) break;
+                        std::fprintf(stderr,
+                                     "nemochonk: expert host tier OOM at %zu chunks (%zu MiB: %s), "
+                                     "retrying at %zu chunks (%zu MiB)\n",
+                                     nchunks, (nchunks * xchunk_bytes_) >> 20, ex.what(), next,
+                                     (next * xchunk_bytes_) >> 20);
+                        nchunks = next;
+                    }
+                }
+                if (xhost_) {
                     xhost_chunks_ = nchunks;
                     const size_t keys = xmoe_blocks_.size() * (size_t) geo_.n_expert;
                     xhost_map_.assign(keys, -1);
                     xhost_freq_.assign(keys, 0);
                     xhost_owner_.assign(nchunks, 0);
                     xhost_stamp_.assign(nchunks, 0);
-                    std::fprintf(stderr, "nemochonk: expert host tier (lot 9): %zu chunks (%zu MiB pinned RAM)\n", nchunks,
-                                 (nchunks * xchunk_bytes_) >> 20);
-                } catch (const std::exception& ex) {
-                    std::fprintf(stderr, "nemochonk: expert host tier not allocated (%s): off\n", ex.what());
-                    xhost_ = nullptr;
+                    if (nchunks < initial_chunks)
+                        std::fprintf(stderr,
+                                     "nemochonk: expert host tier (lot 9): %zu chunks (%zu MiB pinned RAM, "
+                                     "reduced from %zu chunks after OOM)\n",
+                                     nchunks, (nchunks * xchunk_bytes_) >> 20, initial_chunks);
+                    else
+                        std::fprintf(stderr,
+                                     "nemochonk: expert host tier (lot 9): %zu chunks (%zu MiB pinned RAM)\n",
+                                     nchunks, (nchunks * xchunk_bytes_) >> 20);
+                } else {
+                    std::fprintf(stderr, "nemochonk: expert host tier not allocated (%s): off\n", last_err.c_str());
                     xhost_chunks_ = 0;
                 }
             }
