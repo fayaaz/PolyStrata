@@ -134,3 +134,6 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# Local server secrets (.env holds STRATA_API_KEY)
+.env
